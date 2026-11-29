@@ -3,6 +3,7 @@ import {
   ArrowRight, ArrowUp, CircleAlert, FileText, LoaderCircle, Mic, MicOff, Paperclip, Plus, RotateCcw, ShieldCheck, Sparkles, X,
 } from "lucide-react";
 import { API, apiUrl, MAX_DOCUMENT_CHARS, MAX_MESSAGE_CHARS, QUESTIONS, prefersReducedMotion } from "../lib/config.js";
+import { getBackendStatus, getBackendStatusLabel } from "../lib/backendStatus.js";
 import { getFollowUpQuestions } from "../lib/followups.js";
 import useVoiceInput from "../hooks/useVoiceInput.js";
 import Message from "../components/chat/Message.jsx";
@@ -65,17 +66,11 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
 
   useEffect(() => {
     let active = true;
+    let latestRequest = 0;
     const refreshStatus = async () => {
-      try {
-        const response = await fetch(apiUrl("/health", API));
-        const health = await parseResponse(response, "Status check");
-        if (active) setBackendStatus({
-          state: health.index_ready ? "ready" : "index-unavailable",
-          chunks: health.chunks_loaded,
-        });
-      } catch {
-        if (active) setBackendStatus({ state: "offline" });
-      }
+      const requestId = ++latestRequest;
+      const status = await getBackendStatus(apiUrl("/health", API));
+      if (active && requestId === latestRequest) setBackendStatus(status);
     };
     refreshStatus();
     const timer = window.setInterval(refreshStatus, 30000);
@@ -238,10 +233,7 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
   const canSend = !loading && !uploading && (input.trim() || attachment);
   const empty = messages.length === 0;
   const retryableError = chatError && ["network", "server"].includes(chatError.kind);
-  const statusLabel = backendStatus.state === "checking" ? "Checking SVCE index…"
-    : backendStatus.state === "ready" ? "SVCE index available · answers are not independently verified"
-      : backendStatus.state === "index-unavailable" ? "SVCE index unavailable"
-        : "Backend status unavailable";
+  const statusLabel = getBackendStatusLabel(backendStatus.state);
 
   return (
     <main id="main" tabIndex={-1} className="assistant">
