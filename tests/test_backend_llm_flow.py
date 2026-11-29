@@ -464,7 +464,7 @@ class IndexUnavailableTests(unittest.TestCase):
         self.assertEqual(out["mode"], "index_unavailable")
         self.assertEqual(out["sources"], [])
         self.assertEqual(fake.calls, [])
-        self.assertIn("not available", out["answer"])
+        self.assertIn("can't verify this SVCE-specific answer", out["answer"])
 
 
 class AdmissionSourcesTests(unittest.TestCase):

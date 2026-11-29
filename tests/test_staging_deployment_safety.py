@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks, HTTPException
 
 from api import retrieval
 from api import main
+from api import source_eligibility
 
 
 LIBRARY = {
@@ -94,17 +95,31 @@ class StagingDeploymentSafetyTests(unittest.TestCase):
         get_storage.assert_not_called()
 
     def test_chat_filters_candidate_hit_and_returns_safe_no_index_fallback(self):
-        with mock.patch.dict(os.environ, {"STIF_ENABLE_LEGACY_RETRIEVAL": "0"}), \
-             mock.patch.object(retrieval, "retrieve", return_value=[LIBRARY]):
+        with mock.patch.dict(os.environ, {
+            "STIF_ENABLE_LEGACY_RETRIEVAL": "0",
+            "OPENROUTER_API_KEY": "test-key-not-real",
+        }), \
+             mock.patch.object(retrieval, "retrieve", return_value=[LIBRARY]) as retrieve, \
+             mock.patch.object(retrieval.requests, "post") as post:
             result = retrieval.answer_question("Tell me about candidate evidence.")
+            retrieve.assert_not_called()
+            post.assert_not_called()
         self.assertEqual(result["mode"], "index_unavailable")
         self.assertEqual(result["sources"], [])
+        self.assertIn("can't verify this SVCE-specific answer", result["answer"])
         self.assertNotIn("Synthetic candidate evidence", result["answer"])
 
     def test_candidate_marker_blocks_evidence_and_legacy_status_remains_compatible(self):
         self.assertEqual(retrieval._answer_eligible_hits([LIBRARY]), [])
         legacy_record = {**LIBRARY, "candidate_only": False}
         self.assertEqual(retrieval._answer_eligible_hits([legacy_record]), [legacy_record])
+
+    def test_staging_source_eligibility_fails_closed_without_a_verified_generation(self):
+        with mock.patch.dict(os.environ, {"STIF_ENV": "staging"}), \
+             mock.patch.object(source_eligibility, "_snapshot", side_effect=ValueError("missing test snapshot")):
+            filter_hit = source_eligibility.prepare_verified_hit_filter()
+        self.assertIsNotNone(filter_hit)
+        self.assertIsNone(filter_hit({"url": "https://svce.edu.in/unreviewed"}))
 
     def test_explicitly_enabled_retrieval_preserves_existing_index_loading(self):
         with mock.patch.dict(os.environ, {"STIF_ENABLE_LEGACY_RETRIEVAL": "1"}):

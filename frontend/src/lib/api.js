@@ -1,4 +1,4 @@
-import { API } from "./config.js";
+import { API, apiUrl } from "./config.js";
 
 /**
  * Every call to the backend goes through api().
@@ -28,7 +28,7 @@ export async function api(path, { method = "GET", body } = {}) {
   }
   let response;
   try {
-    response = await fetch(`${API}${path}`, init);
+    response = await fetch(apiUrl(path, API), init);
   } catch {
     throw new ApiError(0, "network", "Could not reach the server. Check your connection and try again.");
   }

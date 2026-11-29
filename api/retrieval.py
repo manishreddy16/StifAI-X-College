@@ -25,8 +25,8 @@ from ingestion.runner_lock import IngestionAlreadyRunning, ingestion_lock, inges
 load_dotenv()
 
 LOGGER = logging.getLogger(__name__)
-LLM_REQUEST_TIMEOUT_SECONDS = 120
-OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
+LLM_REQUEST_TIMEOUT_SECONDS = 45
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 LLM_MAX_OUTPUT_TOKENS = 1600
 MAX_USER_DOCUMENT_CHARS = 30_000
@@ -34,11 +34,48 @@ MAX_USER_DOCUMENT_CHARS = 30_000
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _openrouter_configuration() -> tuple[str, str]:
-    """Return the active provider credentials and model using generation defaults."""
+def _openrouter_configuration() -> tuple[str, str, str]:
+    """Return the OpenRouter credentials, model, and OpenAI-compatible API root."""
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    model = os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
-    return api_key, model
+    model = os.getenv("OPENROUTER_MODEL", "").strip() or DEFAULT_OPENROUTER_MODEL
+    base_url = os.getenv("OPENROUTER_BASE_URL", "").strip() or DEFAULT_OPENROUTER_BASE_URL
+    return api_key, model, base_url
+
+
+def _openrouter_key_is_configured(api_key: str) -> bool:
+    placeholders = ("your-", "replace-", "placeholder")
+    return bool(api_key and not api_key.casefold().startswith(placeholders))
+
+
+def _openrouter_chat_completions_url(base_url: str) -> str:
+    try:
+        parsed = urlsplit(base_url)
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid OpenRouter base URL.") from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.rstrip("/").endswith("/chat/completions")
+    ):
+        raise ValueError("OpenRouter base URL must be an HTTPS API root without credentials or query parameters.")
+    return f"{base_url.rstrip('/')}/chat/completions"
+
+
+def openrouter_is_configured() -> bool:
+    """Whether a non-placeholder key and valid OpenAI-compatible endpoint are configured."""
+    api_key, model, base_url = _openrouter_configuration()
+    if not _openrouter_key_is_configured(api_key) or not model:
+        return False
+    try:
+        _openrouter_chat_completions_url(base_url)
+    except ValueError:
+        return False
+    return True
 
 
 def llm_calls_configured() -> bool:
@@ -47,8 +84,7 @@ def llm_calls_configured() -> bool:
     OpenRouter is the active provider. The complete legacy pair remains recognized
     here as a conservative guard for environments transitioning old settings.
     """
-    api_key, model = _openrouter_configuration()
-    openrouter_configured = bool(api_key and model)
+    openrouter_configured = openrouter_is_configured()
     legacy_configured = bool(os.getenv("LLM_API_KEY", "").strip() and os.getenv("LLM_MODEL", "").strip())
     return openrouter_configured or legacy_configured
 
@@ -1381,16 +1417,20 @@ def _generate_with_llm(
     user_document_text: str | None = None,
     user_document_name: str | None = None,
 ) -> str | None:
-    # OpenRouter is the only cloud provider. Keep credentials server-side and
-    # use a fixed official endpoint; only the model ID is configurable.
-    api_key, model = _openrouter_configuration()
+    # OpenRouter is the only cloud provider. Credentials stay server-side.
+    api_key, model, base_url = _openrouter_configuration()
     provider = "openrouter"
 
     # Clean navigation-heavy admission-page chunks before building
     # the context sent to the language model.
     evidence = _filter_admission_evidence(question, evidence)
 
-    if not api_key or not model or (not evidence and not user_document_text):
+    if not _openrouter_key_is_configured(api_key) or not model or (not evidence and not user_document_text):
+        return None
+    try:
+        request_url = _openrouter_chat_completions_url(base_url)
+    except ValueError:
+        LOGGER.warning("LLM configuration invalid (provider=%s, reason=invalid_base_url).", provider)
         return None
 
     context_parts = []
@@ -1456,7 +1496,7 @@ Return only the answer to the student's question.
 
     try:
         response = requests.post(
-            OPENROUTER_CHAT_COMPLETIONS_URL,
+            request_url,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -2110,6 +2150,19 @@ def _answer_eligible_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
             eligible.append(hit)
     return eligible
 
+
+def _index_unavailable_response() -> dict[str, Any]:
+    return {
+        "answer": (
+            "I can't verify this SVCE-specific answer right now because no "
+            "approved college knowledge is available. Please check the "
+            "official SVCE website or contact the relevant college office."
+        ),
+        "sources": [],
+        "mode": "index_unavailable",
+    }
+
+
 def answer_question(
     question: str,
     *,
@@ -2134,12 +2187,19 @@ def answer_question(
         return {"answer": clarification, "sources": [], "mode": "clarification_required"}
     assert question is not None
 
+    if not legacy_retrieval_enabled() and not user_document_text:
+        return _index_unavailable_response()
+
     # Filter governance and legacy candidate markers before retrieval
     # candidate truncation so excluded rows cannot crowd out eligible evidence.
     from api.source_eligibility import prepare_verified_hit_filter
     _ensure_state()
     index_status = get_index_status(refresh=False)
-    registry_filter = prepare_verified_hit_filter(question, index_status=index_status)
+    registry_filter = (
+        prepare_verified_hit_filter(question, index_status=index_status)
+        if legacy_retrieval_enabled()
+        else None
+    )
 
     def answer_filter(hit):
         if not _answer_eligible_hits([hit]):
@@ -2155,15 +2215,7 @@ def answer_question(
 
     if not hits and not user_document_text:
         if not get_index_status().get("index_ready"):
-            return {
-                "answer": (
-                    "The SVCE knowledge base is not available right now, so I "
-                    "can't look up an answer. Please try again later or check "
-                    "the official college website."
-                ),
-                "sources": [],
-                "mode": "index_unavailable",
-            }
+            return _index_unavailable_response()
         fee_result = _answer_current_fee_amount_unavailable(question, [])
         if fee_result is not None:
             return fee_result

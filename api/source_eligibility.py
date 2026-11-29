@@ -21,8 +21,8 @@ SNAPSHOT_PATH = ROOT / "data" / "source_registry" / "snapshot.json"
 GENERATION_MARKER_PATH = ROOT / "data" / ".active_artifact_generation.json"
 
 
-def _production() -> bool:
-    return os.getenv("STIF_ENV", "").strip().lower() in {"prod", "production"}
+def _requires_verified_source_registry() -> bool:
+    return os.getenv("STIF_ENV", "").strip().lower() in {"staging", "prod", "production"}
 
 
 def _snapshot(index_status: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -87,7 +87,7 @@ def prepare_verified_hit_filter(query: str | None = None, *, index_status: dict[
     Applying this callback during ranking prevents ineligible rows from
     consuming the retrieval candidate limit or diversity slots.
     """
-    if not _production():
+    if not _requires_verified_source_registry():
         return None
     requested_years = set(quality.extract_academic_years(query or ""))
     try:

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight, ArrowUp, CircleAlert, FileText, LoaderCircle, Mic, MicOff, Paperclip, Plus, RotateCcw, ShieldCheck, Sparkles, X,
 } from "lucide-react";
-import { API, MAX_DOCUMENT_CHARS, MAX_MESSAGE_CHARS, QUESTIONS, prefersReducedMotion } from "../lib/config.js";
+import { API, apiUrl, MAX_DOCUMENT_CHARS, MAX_MESSAGE_CHARS, QUESTIONS, prefersReducedMotion } from "../lib/config.js";
 import { getFollowUpQuestions } from "../lib/followups.js";
 import useVoiceInput from "../hooks/useVoiceInput.js";
 import Message from "../components/chat/Message.jsx";
@@ -67,7 +67,7 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
     let active = true;
     const refreshStatus = async () => {
       try {
-        const response = await fetch(`${API}/health`);
+        const response = await fetch(apiUrl("/health", API));
         const health = await parseResponse(response, "Status check");
         if (active) setBackendStatus({
           state: health.index_ready ? "ready" : "index-unavailable",
@@ -135,7 +135,7 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
     try {
       let response;
       try {
-        response = await fetch(`${API}/api/v1/chat`, {
+        response = await fetch(apiUrl("/api/v1/chat", API), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -219,7 +219,7 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
       const form = new FormData();
       form.append("file", file);
       let response;
-      try { response = await fetch(`${API}/api/v1/files/extract`, { method: "POST", body: form }); }
+      try { response = await fetch(apiUrl("/api/v1/files/extract", API), { method: "POST", body: form }); }
       catch { throw networkError("reading your file"); }
       const data = await parseResponse(response, "File extraction");
       if (data.truncated || String(data.text || "").length > MAX_DOCUMENT_CHARS) {

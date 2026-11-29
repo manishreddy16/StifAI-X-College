@@ -1,8 +1,10 @@
 import { BookOpen, Building2, GraduationCap, MessageCircle, Zap } from "lucide-react";
+import { apiUrl, resolveApiBaseUrl } from "./apiOrigin.js";
 
 // Same-origin by default: Vite proxies API calls in development and FastAPI serves
 // the built frontend in production. Set VITE_API_BASE_URL only for split hosting.
-export const API = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+export const API = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL, import.meta.env.PROD);
+export { apiUrl };
 export const MAX_MESSAGE_CHARS = 3000;
 export const MAX_DOCUMENT_CHARS = 30000;
 

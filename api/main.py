@@ -26,7 +26,6 @@ from api.artifact_storage import (
     storage_backend,
 )
 from api.retrieval import (
-    DEFAULT_OPENROUTER_MODEL,
     MAX_USER_DOCUMENT_CHARS,
     answer_question,
     describe_serving,
@@ -34,6 +33,7 @@ from api.retrieval import (
     load_latest_report,
     reload_index,
     legacy_retrieval_enabled,
+    openrouter_is_configured,
     hold_index_activation,
     release_index_activation,
 )
@@ -242,10 +242,7 @@ def health():
         ),
         "chunks_loaded": index["chunks_loaded"],
         "index_ready": index["index_ready"],
-        "llm_configured": bool(
-            os.getenv("OPENROUTER_API_KEY", "").strip()
-            and os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
-        ),
+        "llm_configured": openrouter_is_configured(),
     }
 
 

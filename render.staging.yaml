@@ -26,3 +26,9 @@ services:
         value: https://stif-campus-ai-staging.onrender.com
       - key: STIF_ALLOWED_HOSTS
         value: stif-campus-ai-staging.onrender.com
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        value: nvidia/nemotron-3.5-lightning:free
+      - key: OPENROUTER_BASE_URL
+        value: https://openrouter.ai/api/v1

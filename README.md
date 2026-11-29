@@ -45,7 +45,9 @@ allowed and the grounding check then expects an official-verification referral.
 # 1. Backend (from the project root)
 pip install -r requirements-local.txt -r requirements-additions.txt
 cp .env.example .env          # then edit; never commit .env
-# Set OPENROUTER_API_KEY and OPENROUTER_MODEL in .env (default model: nvidia/nemotron-3.5-lightning:free)
+# Set OPENROUTER_API_KEY in a private environment. OPENROUTER_MODEL defaults to
+# nvidia/nemotron-3.5-lightning:free; OPENROUTER_BASE_URL defaults to
+# https://openrouter.ai/api/v1. Never commit a real API key.
 python -m api.manage create-admin --email you@example.com --name "Your Name"   # prompts for a password
 python -m api.manage add-programme "<a programme SVCE really offers>"           # or use Admin > Programmes
 python -m uvicorn api.main:app --port 8000
