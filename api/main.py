@@ -33,6 +33,7 @@ from api.retrieval import (
     get_index_status,
     load_latest_report,
     reload_index,
+    legacy_retrieval_enabled,
     hold_index_activation,
     release_index_activation,
 )
@@ -52,7 +53,6 @@ FRONTEND_DIST = ROOT / "frontend" / "dist"
 
 app = FastAPI(title="STIF.ai SVCE College Assistant", version="0.1.0")
 LOGGER = logging.getLogger(__name__)
-PAGES_FRONTEND_ORIGIN = "https://stifai-x-college.pages.dev"
 
 # Supports the existing 10 MiB upload endpoint plus multipart framing while
 # bounding JSON and chunked request bodies before framework parsing.
@@ -64,8 +64,6 @@ def configured_cors_origins() -> list[str]:
     """Exact browser origins allowed to use credentialed API requests."""
     raw = os.getenv("STIF_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
     origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
-    if PAGES_FRONTEND_ORIGIN not in origins:
-        origins.append(PAGES_FRONTEND_ORIGIN)
     for origin in origins:
         try:
             parsed = urlsplit(origin)
@@ -99,10 +97,17 @@ def enforce_production_database() -> None:
         raise RuntimeError("STIF_ENV=production requires PostgreSQL through STIF_DATABASE_URL.")
 
 
+def ingestion_disabled() -> bool:
+    """Whether ingestion and manual index activation are disabled for this process."""
+    return os.getenv("STIF_DISABLE_INGESTION", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 @app.on_event("startup")
 def _check_production_database() -> None:
     enforce_production_database()
-    if storage_backend() == "r2":
+    if storage_backend() == "r2" and legacy_retrieval_enabled():
         try:
             with startup_phase(LOGGER, "s3.materialize_active") as phase:
                 result = get_storage().materialize_active()
@@ -311,6 +316,8 @@ def index_reload():
     If the new files are missing, empty or invalid, the last known-good index
     keeps serving and ``last_error`` explains why.
     """
+    if ingestion_disabled():
+        raise HTTPException(status_code=503, detail="Index reload is disabled for this deployment.")
     lock_held = ingestion_lock_is_held(ROOT / "data" / ".fast_ingestion.lock")
     pending = bool(_ingest_state.get("activation_pending"))
     if lock_held and not pending:
@@ -396,6 +403,12 @@ def _release_pending_ingestion_lock() -> None:
 
 def _run_ingest_task(start_url: str, max_pages: int):
     global _ingest_state
+    if ingestion_disabled():
+        _ingest_state = {
+            "status": "disabled",
+            "message": "Ingestion is disabled for this deployment.",
+        }
+        return
     activation_held = False
     durable_generation_activated = False
     runner_lock_context = None
@@ -538,6 +551,8 @@ def start_ingestion(
 ):
     global _ingest_state
 
+    if ingestion_disabled():
+        raise HTTPException(status_code=503, detail="Ingestion is disabled for this deployment.")
     if (os.getenv("STIF_ENV", "").strip().lower() in {"prod", "production"}
             and os.getenv("STIF_INGESTION_SINGLE_INSTANCE_CONFIRMED", "").strip() != "1"):
         raise HTTPException(

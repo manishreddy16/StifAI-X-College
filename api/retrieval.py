@@ -92,6 +92,13 @@ def get_retrieval_mode() -> str:
     return DEFAULT_RETRIEVAL_MODE
 
 
+def legacy_retrieval_enabled() -> bool:
+    """Whether local legacy index files may be loaded for retrieval."""
+    return os.getenv("STIF_ENABLE_LEGACY_RETRIEVAL", "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
 @dataclass(frozen=True)
 class _RetrievalState:
     """Chunks and retrieval indexes for the same source, always used together.
@@ -366,6 +373,14 @@ def _ensure_state(force: bool = False) -> _RetrievalState | None:
     """Return the active state, loading or reloading when the files changed."""
     global _STATE, _FAILED_SIGNATURE, _LAST_ERROR, _LAST_ERROR_AT
 
+    if not legacy_retrieval_enabled():
+        with _LOAD_LOCK:
+            _STATE = None
+            _FAILED_SIGNATURE = None
+            _LAST_ERROR = "Legacy retrieval is disabled by STIF_ENABLE_LEGACY_RETRIEVAL."
+            _LAST_ERROR_AT = time.time()
+        return None
+
     state = _STATE
     runner_lock = ROOT / "data" / ".fast_ingestion.lock"
     if not force and (_ACTIVATION_HELD or ingestion_lock_is_held(runner_lock)):
@@ -387,6 +402,12 @@ def _ensure_state(force: bool = False) -> _RetrievalState | None:
         return state
     activation_context = ExitStack()
     try:
+        if not legacy_retrieval_enabled():
+            _STATE = None
+            _FAILED_SIGNATURE = None
+            _LAST_ERROR = "Legacy retrieval is disabled by STIF_ENABLE_LEGACY_RETRIEVAL."
+            _LAST_ERROR_AT = time.time()
+            return None
         state = _STATE
         if not force and (_ACTIVATION_HELD or ingestion_lock_is_held(runner_lock)):
             return state

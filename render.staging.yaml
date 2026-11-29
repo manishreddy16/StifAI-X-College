@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: stif-campus-ai-staging
+    runtime: python
+    region: singapore
+    plan: free
+    buildCommand: pip install -r requirements-local.txt -r requirements-additions.txt && cd frontend && npm ci && npm run build && cd ..
+    startCommand: python -m api.manage init-db && python -m uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /ready
+    envVars:
+      - key: STIF_ENV
+        value: staging
+      - key: STIF_DB_PATH
+        value: /tmp/stif-campus-ai-staging.sqlite3
+      - key: STIF_STORAGE_BACKEND
+        value: local
+      - key: STIF_ENABLE_LEGACY_RETRIEVAL
+        value: "0"
+      - key: STIF_DISABLE_INGESTION
+        value: "1"
+      - key: STIF_COOKIE_SECURE
+        value: "1"
+      - key: STIF_SESSION_HOURS
+        value: "12"
+      - key: STIF_CORS_ORIGINS
+        value: https://stif-campus-ai-staging.onrender.com
+      - key: STIF_ALLOWED_HOSTS
+        value: stif-campus-ai-staging.onrender.com
