@@ -4,9 +4,11 @@ Skipped automatically when fastapi/httpx are not installed (same convention as t
 """
 
 import os
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     from fastapi import FastAPI
@@ -128,7 +130,8 @@ class CampusHttpTests(unittest.TestCase):
 
     # ---- authorization
     def test_admin_api_requires_authentication_and_admin_role(self):
-        paths = ["/api/v1/admin/stats", "/api/v1/admin/enquiries", "/api/v1/admin/enquiries/1", "/api/v1/admin/programmes"]
+        paths = ["/api/v1/admin/stats", "/api/v1/admin/enquiries", "/api/v1/admin/enquiries/1", "/api/v1/admin/programmes",
+                 "/api/v1/admin/sources", "/api/v1/admin/sources/missing", "/api/v1/admin/sources/missing/history"]
         for p in paths:
             self.assertEqual(self.client.get(p).status_code, 401, p)
         stu = self.new_client()
@@ -137,6 +140,36 @@ class CampusHttpTests(unittest.TestCase):
             self.assertEqual(stu.get(p).status_code, 403, p)
         self.assertEqual(stu.patch("/api/v1/admin/enquiries/1", json={"status": "closed"}, headers=H).status_code, 403)
         self.assertEqual(stu.post("/api/v1/admin/programmes", json={"name": "Nope"}, headers=H).status_code, 403)
+
+    def test_source_review_api_is_admin_only_and_validates_review(self):
+        from api import db, source_registry
+        conn = db.connect()
+        source_registry.register_discovery(conn, [{"url": "https://svce.edu.in/admissions", "title": "Admissions",
+                                                   "content_hash": "a" * 64, "success": True}])
+        conn.close()
+        self.login(self.client, "admin@example.com")
+        listing = self.client.get("/api/v1/admin/sources?status=OFFICIAL_UNVERIFIED&page=1&page_size=10")
+        self.assertEqual(listing.status_code, 200)
+        source = listing.json()["items"][0]
+        source_id = source["source_id"]
+        self.assertEqual(source["verification_status"], "OFFICIAL_UNVERIFIED")
+        bad = self.client.post(f"/api/v1/admin/sources/{source_id}/verify", headers=H, json={"evidence_notes": ""})
+        self.assertEqual(bad.status_code, 422)
+        approved = self.client.post(f"/api/v1/admin/sources/{source_id}/verify", headers=H,
+                                    json={"evidence_notes": "Checked against official notice", "academic_year": "2026-27"})
+        self.assertEqual((approved.status_code, approved.json()["source"]["verification_status"]), (200, "VERIFIED"))
+        history = self.client.get(f"/api/v1/admin/sources/{source_id}/history")
+        self.assertEqual([item["action"] for item in history.json()["items"]], ["DISCOVERED", "REVIEW_DECISION"])
+
+    def test_source_mutations_require_csrf_header(self):
+        from api import db, source_registry
+        conn = db.connect()
+        source_registry.register_discovery(conn, [{"url": "https://svce.edu.in/contact", "success": True}])
+        source = source_registry.list_sources(conn)["items"][0]
+        conn.close()
+        self.login(self.client, "admin@example.com")
+        response = self.client.post(f"/api/v1/admin/sources/{source['source_id']}/reject", json={"reason": "Not authoritative"})
+        self.assertEqual((response.status_code, response.json()["error"]["code"]), (403, "csrf"))
 
     def test_student_sees_only_own_enquiries(self):
         a, b = self.new_client(), self.new_client()
@@ -170,6 +203,21 @@ class CampusHttpTests(unittest.TestCase):
     # ---- existing operational endpoints are now admin-only
     def test_existing_ops_endpoints_require_admin(self):
         try:
+            from api import retrieval
+            root = Path(self._tmp.name) / "retrieval"
+            fast = root / "data" / "index_fast" / "chunks.jsonl"
+            fast.parent.mkdir(parents=True)
+            fast.write_text(json.dumps({
+                "chunk_id": "health-test", "doc_id": "health-test", "title": "SVCE test",
+                "url": "https://svce.edu.in/test", "text": "Synthetic SVCE Tirupati health test index.",
+            }) + "\n", encoding="utf-8")
+            for name, value in (("ROOT", root), ("FAST_CHUNKS_PATH", fast),
+                                ("OLD_CHUNKS_PATH", root / "absent" / "chunks.jsonl")):
+                patcher = mock.patch.object(retrieval, name, value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            retrieval._reset_state_for_tests()
+            self.addCleanup(retrieval._reset_state_for_tests)
             from api.main import app as main_app
         except Exception as exc:  # retrieval stack may be missing
             self.skipTest(f"api.main not importable here: {exc}")

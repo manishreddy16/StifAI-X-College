@@ -68,7 +68,8 @@ class RuntimeReadinessTests(unittest.TestCase):
             yield SimpleNamespace(execute=mock.Mock(return_value=result))
 
         response = Response()
-        with mock.patch("api.main.db.session", side_effect=session):
+        with mock.patch("api.main.db.session", side_effect=session), \
+             mock.patch("api.main.storage_backend", return_value="local"):
             self.assertEqual(readiness(response), {"status": "ready"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "no-store")

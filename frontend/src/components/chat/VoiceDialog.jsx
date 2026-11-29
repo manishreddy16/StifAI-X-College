@@ -31,13 +31,12 @@ export default function VoiceDialog({ transcript, onStop }) {
         <button type="button" className="icon-btn voice-close" onClick={onStop} aria-label="Stop voice input"><X size={18} /></button>
         <div className="voice-orb-wrap" aria-hidden="true">
           <div className="voice-orb"><AudioLines size={34} /></div>
-          <span className="voice-ring ring-one" /><span className="voice-ring ring-two" />
         </div>
         <p className="voice-eyebrow"><span className="voice-live-dot" aria-hidden="true" /> Live voice input</p>
         <h2 id="voice-title">I’m listening</h2>
         <p id="voice-help" className="voice-help">Speak naturally. Pause whenever you need — I’ll keep listening until you stop.</p>
         <div className="voice-wave" aria-hidden="true">
-          {Array.from({ length: 33 }, (_, i) => <i key={i} style={{ "--bar": `${10 + ((i * 17 + 9) % 31)}px`, "--delay": `${(i % 11) * -0.09}s` }} />)}
+          {Array.from({ length: 15 }, (_, i) => <i key={i} style={{ "--bar": `${12 + ((i * 17 + 9) % 27)}px`, "--delay": `${(i % 7) * -0.09}s` }} />)}
         </div>
         <div className="voice-transcript" aria-live="polite">
           <span>Live transcript</span>

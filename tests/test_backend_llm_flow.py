@@ -41,7 +41,7 @@ LIB_CHUNKS = [
 class FakeLLM:
     """Records every call; returns a canned completion (or raises)."""
 
-    def __init__(self, content="Fourteen days, per the library page.", exc=None, status=200, body=None):
+    def __init__(self, content="Fourteen days, per the library page. [Source 1]", exc=None, status=200, body=None):
         self.calls = []
         self.content, self.exc, self.status, self.body = content, exc, status, body
 
@@ -85,6 +85,63 @@ class FlowCase(unittest.TestCase):
 
 
 class GroundedAnswerTests(FlowCase):
+    def test_current_fee_amount_query_abstains_and_cites_only_accounts_referral(self):
+        terms_url = "https://svce.edu.in/terms&condition.php"
+        hits = [
+            {"chunk_id": "nirf", "doc_id": "nirf", "title": "NIRF-2025_ENGINEERING_SVCE.pdf",
+             "url": "https://svce.edu.in/files/quick_links/nirf/2025/NIRF-2025_ENGINEERING_SVCE.pdf",
+             "text": "Financial totals and fees navigation."},
+            {"chunk_id": "accounts", "doc_id": "accounts", "title": "SVCE Tirupati",
+             "url": terms_url, "text": "Accounts Department contact information; no current fee amount."},
+        ]
+        with mock.patch.object(retrieval, "retrieve", return_value=hits):
+            out = retrieval.answer_question("What are the current tuition and other fee amounts?")
+        self.assertEqual(out["mode"], "fee_amount_unverified")
+        self.assertEqual(out["sources"], [{"title": "SVCE Tirupati", "url": terms_url}])
+        self.assertIn("couldn't verify a current", out["answer"])
+        self.assertNotIn("NIRF", out["answer"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_fee_referral_without_retrieved_official_accounts_source_has_no_citation(self):
+        nirf = {"chunk_id": "nirf", "doc_id": "nirf", "title": "NIRF-2025_ENGINEERING_SVCE.pdf",
+                "url": "https://svce.edu.in/files/quick_links/nirf/2025/NIRF-2025_ENGINEERING_SVCE.pdf",
+                "text": "Fees are mentioned in a navigation menu."}
+        with mock.patch.object(retrieval, "retrieve", return_value=[nirf]):
+            out = retrieval.answer_question("What are the current tuition and other fee amounts?")
+        self.assertEqual(out["mode"], "fee_amount_unverified")
+        self.assertEqual(out["sources"], [])
+
+    def test_conflicting_official_principal_listings_are_reported_without_choosing_one(self):
+        about = {
+            "chunk_id": "about-principal", "doc_id": "about-principal",
+            "title": "About Us", "url": "https://svce.edu.in/aboutus.php",
+            "text": "Principal: Prof. Dr. K. Chandrasekhar Reddy.",
+        }
+        council_url = "https://svce.edu.in/files/quick_links/Academic_Council_members_MOM.pdf"
+        council = {
+            "chunk_id": "council-principal", "doc_id": "council-principal",
+            "title": "Academic Council members", "url": council_url,
+            "text": "Academic Council 2024-25 to 2026-27; Principal and Chair: Dr. N. Sudhakar Reddy.",
+        }
+        with mock.patch.object(retrieval, "retrieve", return_value=[about, council]):
+            out = retrieval.answer_question("Who is the current SVCE principal?")
+        self.assertEqual(out["mode"], "conflicting_evidence")
+        self.assertEqual([source["url"] for source in out["sources"]], [about["url"], council_url])
+        self.assertIn("does not establish which appointment is current", out["answer"])
+        self.assertIn("Prof. Dr. K. Chandrasekhar Reddy", out["answer"])
+        self.assertIn("Dr. N. Sudhakar Reddy", out["answer"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_principal_conflict_guard_requires_both_attributable_listings(self):
+        about = {
+            "chunk_id": "about-principal", "doc_id": "about-principal",
+            "title": "About Us", "url": "https://svce.edu.in/aboutus.php",
+            "text": "Principal: Prof. Dr. K. Chandrasekhar Reddy.",
+        }
+        with mock.patch.object(retrieval, "retrieve", return_value=[about]):
+            out = retrieval.answer_question("Who is the current SVCE principal?")
+        self.assertNotEqual(out["mode"], "conflicting_evidence")
+
     def test_context_urls_and_question_reach_the_llm(self):
         out = retrieval.answer_question("What is the library borrowing period?")
         self.assertEqual(len(self.fake.calls), 1)
@@ -122,6 +179,7 @@ class GroundedAnswerTests(FlowCase):
         self.assertGreater(call["timeout"], 0)
 
     def test_user_document_is_separate_unverified_context_and_needs_no_index_match(self):
+        self.fake.content = "The notes describe a campus event."
         out = retrieval.answer_question(
             "Summarize the attached notes",
             user_document_text="Private note content for analysis.",
@@ -169,6 +227,7 @@ class GroundedAnswerTests(FlowCase):
             improved = retrieval.answer_question("library book return rule")
         self.assertEqual(improved["mode"], "insufficient_evidence")
         self.assertEqual(self.fake.calls, [])
+        self.fake.content = "The library index contains a book return rule. [Source 1]"
         with mock.patch.dict(os.environ, {"RETRIEVAL_MODE": "legacy"}):
             legacy = retrieval.answer_question("library book return rule")
         self.assertEqual(legacy["mode"], "llm_grounded")
@@ -183,6 +242,7 @@ class GroundedAnswerTests(FlowCase):
              "text": nav + f" Unrelated content number {i} about gardens."} for i in range(40)]
         write_jsonl(self.path, rows)
         retrieval._reset_state_for_tests()
+        self.fake.content = "The placement cell publishes placement information. [Source 1]"
         for question in ("Tell me about placements", "placements"):
             self.fake.calls.clear()
             out = retrieval.answer_question(question)
@@ -195,10 +255,13 @@ class GroundedAnswerTests(FlowCase):
         self.assertEqual(self.fake.calls, [])
 
     def test_markdown_year_normalisation_applies_to_llm_answer(self):
-        self.fake.content = "Package in 2023–2024 was high."
+        scoped = dict(LIB_CHUNKS[0], text=LIB_CHUNKS[0]["text"] + " Academic year 2023-24.")
+        write_jsonl(self.path, [scoped] + LIB_CHUNKS[1:])
+        retrieval._reset_state_for_tests()
+        self.fake.content = "The library page notes academic year 2023?24. [Source 1]"
         out = retrieval.answer_question("What is the library borrowing period?")
-        self.assertNotEqual(out["answer"], "")
         self.assertEqual(out["mode"], "llm_grounded")
+        self.assertIn("2023-24", out["answer"])
 
 
 class NoEvidenceTests(FlowCase):
@@ -235,7 +298,7 @@ class NoEvidenceTests(FlowCase):
 class LLMFailureTests(FlowCase):
     def _assert_unavailable(self, out):
         self.assertEqual(out["mode"], "generation_unavailable")
-        self.assertEqual(out["sources"], [{"title": "Library", "url": "https://example.test/library"}])
+        self.assertEqual(out["sources"], [])
         # raw chunk text is never shown to students
         self.assertNotIn("MARKER-LIB-TEXT", out["answer"])
         self.assertNotIn("fourteen days", out["answer"].lower())
@@ -297,11 +360,53 @@ class LLMFailureTests(FlowCase):
         self.assertIn("reason=missing_choices", "\n".join(logs.output))
 
     def test_text_blocks_are_supported(self):
-        self.fake.body = {"choices": [{"message": {"content": [{"type": "text", "text": "Fourteen days."}]},
+        self.fake.body = {"choices": [{"message": {"content": [{"type": "text", "text": "Fourteen days. [Source 1]"}]},
                                        "finish_reason": "stop"}]}
         out = retrieval.answer_question("What is the library borrowing period?")
         self.assertEqual(out["mode"], "llm_grounded")
         self.assertEqual(out["answer"], "Fourteen days.")
+
+    def test_unmarked_completion_is_not_returned_with_retrieved_source_cards(self):
+        self.fake.content = "Fourteen days."
+        out = retrieval.answer_question("What is the library borrowing period?")
+        self.assertEqual(out["mode"], "generation_unavailable")
+        self.assertEqual(out["sources"], [])
+
+    def test_unsupported_numeric_claim_is_rejected_without_citation(self):
+        self.fake.content = "The library borrowing period is 30 days. [Source 1]"
+        out = retrieval.answer_question("What is the library borrowing period?")
+        self.assertEqual(out["mode"], "insufficient_evidence")
+        self.assertEqual(out["sources"], [])
+        self.assertIn("does not support the number", out["answer"])
+
+    def test_currency_formats_are_checked_but_reversed_ranges_are_rejected(self):
+        self.assertTrue(retrieval._numeric_claims_supported("₹12,000 [Source 1]", "Rs. 12,000 per year"))
+        self.assertFalse(retrieval._numeric_claims_supported("4.5–8.5 LPA", "8.5–4.5 LPA"))
+
+    def test_explicit_academic_year_mismatch_is_not_answered_as_requested_year(self):
+        evidence = dict(LIB_CHUNKS[0], title="Placements 2024-25", url="https://svce.edu.in/placements.php",
+                        text="Placement report 2024-25 records 300 students placed.")
+        self.fake.content = "The report records 300 students in 2024-25. [Source 1]"
+        with mock.patch.object(retrieval, "retrieve", return_value=[evidence]):
+            out = retrieval.answer_question("How many students were placed in 2023-24?")
+        self.assertEqual(out["mode"], "insufficient_evidence")
+        self.assertEqual(out["sources"], [])
+        self.assertIn("different academic year", out["answer"])
+
+    def test_invalid_source_marker_is_rejected(self):
+        self.fake.content = "Fourteen days. [Source 2]"
+        out = retrieval.answer_question("What is the library borrowing period?")
+        self.assertEqual(out["mode"], "generation_unavailable")
+        self.assertEqual(out["sources"], [])
+
+    def test_only_cited_hits_are_returned_as_source_cards(self):
+        hits = [dict(LIB_CHUNKS[0]),
+                dict(LIB_CHUNKS[0], chunk_id="lib2", url="https://example.test/library-copy", doc_id="lib2",
+                     title="Library copy", text="Library borrowing is fourteen days. Secondary source marker.")]
+        self.fake.content = "Fourteen days. [Source 2]"
+        with mock.patch.object(retrieval, "retrieve", return_value=hits):
+            out = retrieval.answer_question("What is the library borrowing period?")
+        self.assertEqual(out["sources"], [{"title": "Library copy", "url": "https://example.test/library-copy"}])
 
     def test_refusal_and_truncated_output_use_safe_fallback(self):
         for choice in (
@@ -335,7 +440,7 @@ class LLMNotConfiguredTests(FlowCase):
         out = retrieval.answer_question("What is the library borrowing period?")
         self.assertEqual(self.fake.calls, [])
         self.assertEqual(out["mode"], "generation_unavailable")
-        self.assertEqual(len(out["sources"]), 1)
+        self.assertEqual(out["sources"], [])
 
     def test_old_generic_key_is_not_used(self):
         with mock.patch.dict(os.environ, {"LLM_API_KEY": "legacy-key", "LLM_MODEL": "legacy-model"}):
@@ -367,7 +472,7 @@ class AdmissionSourcesTests(unittest.TestCase):
 
     def test_admission_question_cites_official_page_when_retrieved(self):
         with tmpdir() as d, serving(write_jsonl(d / "h.jsonl", HEURISTIC_CHUNKS)):
-            fake = FakeLLM("Admission is through counselling.")
+            fake = FakeLLM("Admission is through counselling. [Source 1]")
             with mock.patch.object(retrieval.requests, "post", fake), mock.patch.dict(os.environ, FAKE_ENV):
                 out = retrieval.answer_question("What is the admission process?")
         self.assertEqual(out["mode"], "llm_grounded")
@@ -379,7 +484,7 @@ class AdmissionSourcesTests(unittest.TestCase):
             {"chunk_id": f"p{i}", "doc_id": f"p{i}", "title": f"N{i}", "url": f"https://example.test/p/{i}",
              "text": f"Unrelated notice {i}."} for i in range(8)]
         with tmpdir() as d, serving(write_jsonl(d / "a.jsonl", rows)):
-            fake = FakeLLM("Merit based.")
+            fake = FakeLLM("Merit based. [Source 1]")
             with mock.patch.object(retrieval.requests, "post", fake), mock.patch.dict(os.environ, FAKE_ENV):
                 out = retrieval.answer_question("lateral entry admission")
         self.assertEqual(out["mode"], "llm_grounded")
@@ -389,6 +494,17 @@ class AdmissionSourcesTests(unittest.TestCase):
         hits = [{"url": "https://example.test/x", "title": "X"}]
         self.assertEqual(retrieval._build_sources(hits, "admission"), [{"title": "X", "url": "https://example.test/x"}])
         self.assertEqual(retrieval._build_sources([], "admission"), [])
+
+    def test_duplicate_passage_provenance_expands_to_legacy_citation_shape(self):
+        hits = [{"chunk_id": "first", "title": "Primary", "url": "https://example.test/a",
+                 "source_refs": [
+                     {"title": "Primary", "url": "https://example.test/a"},
+                     {"title": "Secondary", "url": "https://example.test/b"},
+                 ]}]
+        self.assertEqual(retrieval._build_sources(hits), [
+            {"title": "Primary", "url": "https://example.test/a"},
+            {"title": "Secondary", "url": "https://example.test/b"},
+        ])
 
 
 class NullMetadataFlowTests(unittest.TestCase):
@@ -414,6 +530,22 @@ class ContactFlowTests(unittest.TestCase):
                 hits = retrieval.retrieve("college contact phone number", limit=5)
         self.assertTrue(hits)
         self.assertEqual({h["url"].rstrip("/") for h in hits}, {"https://svce.edu.in/contactus.php"})
+
+    def test_contact_answer_uses_only_the_svce_tirupati_labelled_office_number(self):
+        hit = {"title": "Contact Us", "url": "https://svce.edu.in/contactus.php",
+               "text": "SVCE Tirupati Main Campus Principal Office: +91-8886644348. "
+                       "SVEC Campus Principal Office: +91-8777123456."}
+        result = retrieval._answer_contact_from_official_page("How can I contact the principal's office?", [hit])
+        self.assertEqual(result["mode"], "official_contact_source")
+        self.assertIn("+91-8886644348", result["answer"])
+        self.assertNotIn("+91-8777123456", result["answer"])
+
+    def test_contact_number_without_svce_campus_label_is_not_reused(self):
+        hit = {"title": "Contact Us", "url": "https://svce.edu.in/contactus.php",
+               "text": "SVEC Campus Principal Office: +91-8777123456."}
+        result = retrieval._answer_contact_from_official_page("How can I contact the principal's office?", [hit])
+        self.assertEqual(result["mode"], "contact_not_verified")
+        self.assertNotIn("+91-8777123456", result["answer"])
 
 
 @unittest.skipUnless(
@@ -446,9 +578,25 @@ class HttpEndpointTests(FlowCase):
         self.assertEqual(self.client.post("/api/v1/chat", json={"message": ""}).status_code, 422)
         self.assertEqual(self.client.post("/api/v1/chat", json={}).status_code, 422)
         self.assertEqual(self.client.post("/api/v1/chat", json={"message": "x" * 3001}).status_code, 422)
+        self.assertEqual(self.client.post("/api/v1/chat", json={
+            "message": "follow-up", "prior_user_messages": ["one", "two", "three", "four", "five"],
+        }).status_code, 422)
+
+    def test_chat_accepts_bounded_prior_user_context_and_preserves_response_contract(self):
+        result = {"answer": "Please clarify.", "sources": [], "mode": "clarification_required"}
+        context = ["For the CSE department, which laboratory information does SVCE Tirupati publish?"]
+        with mock.patch("api.main.answer_question", return_value=result) as answer:
+            response = self.client.post("/api/v1/chat", json={
+                "message": "What about its fees?", "prior_user_messages": context,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json()), {"answer", "sources", "mode"})
+        answer.assert_called_once_with("What about its fees?", user_document_text=None,
+                                      user_document_name=None, prior_user_messages=context)
 
     def test_chat_attachment_has_independent_limit_and_is_not_truncated(self):
         content = ("student-provided context " * 600).strip()
+        self.fake.content = "The uploaded document contains student-provided campus notes."
         response = self.client.post("/api/v1/chat", json={
             "message": "Summarize the attached document",
             "attachment_name": "notes.txt",

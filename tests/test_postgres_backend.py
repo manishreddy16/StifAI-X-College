@@ -175,13 +175,13 @@ class BackendSelectionTests(unittest.TestCase):
         fake = FakePsycopg(state)
         env = {"STIF_DATABASE_URL": "postgresql://user:secret@localhost/stif_test"}
         with mock.patch.dict(os.environ, env), mock.patch("api.db._load_psycopg", return_value=(fake, object())):
-            self.assertEqual(db.init_db(), [1])
+            self.assertEqual(db.init_db(), [1, 2])
             self.assertEqual(db.init_db(), [])
         first_sql = [sql for sql, _ in state.calls]
         self.assertEqual(first_sql[0], "BEGIN")
         self.assertEqual(first_sql[1], "SELECT pg_advisory_xact_lock(%s)")
         self.assertIn("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)", first_sql)
-        self.assertEqual(state.migration_versions, {1})
+        self.assertEqual(state.migration_versions, {1, 2})
 
 
 def _integration_db_is_explicitly_disposable() -> bool:
@@ -268,7 +268,7 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 conn.close()
 
     def test_account_session_programme_and_enquiry_contracts(self):
-        self.assertEqual(self.initial_migrations, [1])
+        self.assertEqual(self.initial_migrations, [1, 2])
         self.assertEqual(self.repeat_migrations, [])
         marker = uuid4().hex
         conn = db.connect()

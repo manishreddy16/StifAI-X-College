@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from api import enquiry_service as es
+from api import source_registry as sr
+from api.auth_service import AuthUser
 from api.web_common import get_conn, no_store, require_admin, require_csrf_header
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"],
@@ -25,6 +27,12 @@ class ProgrammeCreate(BaseModel):
 
 class ProgrammeUpdate(BaseModel):
     is_active: Any = None
+
+
+class SourceReview(BaseModel):
+    evidence_notes: str = Field(default="", max_length=10000)
+    reason: str = Field(default="", max_length=5000)
+    academic_year: str | None = Field(default=None, min_length=4, max_length=20)
 
 
 @router.get("/stats")
@@ -65,3 +73,60 @@ def update_programme(programme_id: int, body: ProgrammeUpdate, conn=Depends(get_
         from api.errors import ValidationFailed
         raise ValidationFailed({"is_active": "Send true or false."})
     return {"programme": es.set_programme_active(conn, programme_id, body.is_active)}
+
+
+@router.get("/sources")
+def list_sources(status: str | None = None, active: bool | None = None,
+                 page: int = Query(default=1, ge=1, le=100000),
+                 page_size: int = Query(default=20, ge=1, le=100), conn=Depends(get_conn)):
+    return sr.list_sources(conn, status=status, active=active, page=page, page_size=page_size)
+
+
+@router.get("/sources/{source_id}")
+def get_source(source_id: str, conn=Depends(get_conn)):
+    return {"source": sr.get_source(conn, source_id)}
+
+
+@router.get("/sources/{source_id}/history")
+def source_history(source_id: str, conn=Depends(get_conn)):
+    source = sr.get_source(conn, source_id)
+    return {"source_id": source_id, "items": source["history"]}
+
+
+def _decide_source(source_id: str, target: str, body: SourceReview, reviewer: AuthUser, conn):
+    notes = body.evidence_notes if target == "VERIFIED" else body.reason
+    return {"source": sr.review_source(
+        conn, source_id, target=target, reviewer_id=reviewer.id, reviewer_email=reviewer.email,
+        notes=notes, academic_year=body.academic_year,
+    )}
+
+
+@router.post("/sources/{source_id}/verify")
+def verify_source(source_id: str, body: SourceReview, reviewer: AuthUser = Depends(require_admin), conn=Depends(get_conn)):
+    return _decide_source(source_id, "VERIFIED", body, reviewer, conn)
+
+
+@router.post("/sources/{source_id}/outdated")
+def mark_source_outdated(source_id: str, body: SourceReview, reviewer: AuthUser = Depends(require_admin), conn=Depends(get_conn)):
+    return _decide_source(source_id, "OUTDATED", body, reviewer, conn)
+
+
+@router.post("/sources/{source_id}/conflict")
+def mark_source_conflicting(source_id: str, body: SourceReview, reviewer: AuthUser = Depends(require_admin), conn=Depends(get_conn)):
+    return _decide_source(source_id, "CONFLICTING", body, reviewer, conn)
+
+
+@router.post("/sources/{source_id}/reject")
+def reject_source(source_id: str, body: SourceReview, reviewer: AuthUser = Depends(require_admin), conn=Depends(get_conn)):
+    return _decide_source(source_id, "REJECTED", body, reviewer, conn)
+
+
+@router.post("/sources/{source_id}/reopen")
+def reopen_source(source_id: str, body: SourceReview, reviewer: AuthUser = Depends(require_admin), conn=Depends(get_conn)):
+    if not body.reason.strip():
+        from api.errors import ValidationFailed
+        raise ValidationFailed({"reason": "A reason is required to reopen a source."})
+    result = sr.review_source(conn, source_id, target="OFFICIAL_UNVERIFIED", reviewer_id=reviewer.id,
+                              reviewer_email=reviewer.email, notes=body.reason, academic_year=body.academic_year,
+                              action="REOPENED")
+    return {"source": result}

@@ -12,6 +12,7 @@ from tests._support import BM25_STUBBED, make_chunks, stage, write_chunks
 
 from api import retrieval
 from ingestion.index_publisher import CHUNKS_FILENAME, publish_index
+from ingestion.runner_lock import ingestion_lock
 
 QUERY = "library timings"
 
@@ -25,6 +26,9 @@ class RetrievalCase(unittest.TestCase):
         self.old_dir = root / "data" / "index"
         self.fast = self.fast_dir / CHUNKS_FILENAME
         self.old = self.old_dir / CHUNKS_FILENAME
+        p = mock.patch.object(retrieval, "ROOT", root)
+        p.start()
+        self.addCleanup(p.stop)
         for name, value in (("FAST_CHUNKS_PATH", self.fast), ("OLD_CHUNKS_PATH", self.old)):
             p = mock.patch.object(retrieval, name, value)
             p.start()
@@ -94,6 +98,41 @@ class PriorityAndCompatibilityTests(RetrievalCase):
         self.assertEqual(self.served_markers(), {"old"})
         write_chunks(self.fast, make_chunks("fast"))
         self.assertEqual(self.served_markers(), {"fast"})
+
+    def test_activation_gate_holds_old_index_until_explicit_activation(self):
+        write_chunks(self.fast, make_chunks("old"))
+        self.assertEqual(self.served_markers(), {"old"})
+        retrieval.hold_index_activation()
+        try:
+            write_chunks(self.fast, make_chunks("candidate"))
+            self.assertEqual(self.served_markers(), {"old"})
+            result = retrieval.reload_index()
+            self.assertTrue(result["reloaded"])
+            self.assertEqual(self.served_markers(), {"candidate"})
+        finally:
+            retrieval.release_index_activation()
+
+    def test_cross_process_runner_lock_holds_auto_reload(self):
+        write_chunks(self.fast, make_chunks("old"))
+        self.assertEqual(self.served_markers(), {"old"})
+        root = self.fast.parents[2]
+        lock_path = self.fast.parents[1] / ".fast_ingestion.lock"
+        with mock.patch.object(retrieval, "ROOT", root):
+            with ingestion_lock(lock_path):
+                write_chunks(self.fast, make_chunks("candidate"))
+                self.assertEqual(self.served_markers(), {"old"})
+            self.assertEqual(self.served_markers(), {"candidate"})
+
+    def test_activation_access_guard_closes_lock_check_to_load_race(self):
+        write_chunks(self.fast, make_chunks("old"))
+        self.assertEqual(self.served_markers(), {"old"})
+        root = self.fast.parents[2]
+        guard_path = self.fast.parents[1] / ".fast_index_activation.lock"
+        with mock.patch.object(retrieval, "ROOT", root):
+            with ingestion_lock(guard_path):
+                write_chunks(self.fast, make_chunks("candidate"))
+                self.assertEqual(self.served_markers(), {"old"})
+            self.assertEqual(self.served_markers(), {"candidate"})
 
     def test_active_fast_turns_invalid_does_not_fall_back_to_old(self):
         write_chunks(self.old, make_chunks("old"))
@@ -312,6 +351,15 @@ class ServingStatusTests(RetrievalCase):
         info = retrieval.describe_serving(self.old, "x")
         self.assertFalse(info["serving_published_index"])
         self.assertEqual(info["serving_reason"], "No index is being served.")
+
+    def test_missing_served_digest_does_not_confirm_exact_publication(self):
+        with mock.patch.object(retrieval, "get_index_status", return_value={
+            "source": str(self.fast), "sha256": None, "index_ready": True,
+            "serving_index": "fast", "serving_stale": False, "last_error": None,
+        }):
+            info = retrieval.describe_serving(self.fast, "a" * 64)
+        self.assertFalse(info["serving_published_index"])
+        self.assertIn("differs", info["serving_reason"])
 
 
 class ConcurrencyTests(RetrievalCase):

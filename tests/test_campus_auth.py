@@ -167,7 +167,7 @@ class MigrationAndLimiterTests(DbTestCase):
                                       password=GOOD_PASSWORD, now=T0)
         self.assertEqual(db.init_db(self.db_file), [])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1)
-        self.assertEqual([r[0] for r in self.conn.execute("SELECT version FROM schema_migrations")], [1])
+        self.assertEqual([r[0] for r in self.conn.execute("SELECT version FROM schema_migrations")], [1, 2])
 
     def test_rate_limiter_blocks_then_releases(self):
         now = [0.0]

@@ -82,7 +82,7 @@ class MissingIndexTests(IndexCase):
         self.serve()
         out = retrieval.answer_question(Q)
         self.assertEqual(out["mode"], "generation_unavailable")  # retrieved, LLM not configured
-        self.assertEqual(out["sources"][0]["url"], "https://example.test/library")
+        self.assertEqual(out["sources"], [])  # no factual response was generated to cite
 
     def test_legacy_mode_also_reports_unavailable(self):
         with mock.patch.dict(os.environ, {"RETRIEVAL_MODE": "legacy"}):
@@ -219,7 +219,7 @@ class StaleIndexTests(IndexCase):
         self.write(self.fast, "")
         out = retrieval.answer_question(Q)
         self.assertEqual(out["mode"], "generation_unavailable")  # retrieval worked; LLM off in this test
-        self.assertEqual(out["sources"][0]["url"], "https://example.test/library")
+        self.assertEqual(out["sources"], [])  # no factual response was generated to cite
 
     def test_deleted_file_keeps_serving(self):
         self.serve()

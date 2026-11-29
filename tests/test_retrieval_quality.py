@@ -61,6 +61,10 @@ class NormalisationTests(unittest.TestCase):
     def test_keep_stop(self):
         self.assertIn("the", rq.tokenize("the library", keep_stop=True))
 
+    def test_academic_years_normalize_only_explicit_consecutive_ranges(self):
+        self.assertEqual(rq.extract_academic_years("AY 2023/24 and 2024-2025"), ("2023-24", "2024-25"))
+        self.assertEqual(rq.extract_academic_years("packages 8.5-12.0 LPA and 2023-25"), ())
+
 
 class StemTests(unittest.TestCase):
     def test_plurals(self):
@@ -428,6 +432,21 @@ class DefectFixTests(_CorpusCase):
 
 
 class ResultShapeTests(_CorpusCase):
+    def test_explicit_fact_type_mismatch_is_penalized(self):
+        self.assertLess(retrieval._intent_mismatch_penalty(
+            "What is the current tuition fee?", "Placements 2024-25", "https://svce.edu.in/placements.php",
+            "Placement report lists packages and students placed."), 0)
+        self.assertLess(retrieval._intent_mismatch_penalty(
+            "What placement statistics are published?", "Fee Structure", "https://svce.edu.in/fees.php",
+            "Fee amounts by programme."), 0)
+        self.assertLess(retrieval._intent_mismatch_penalty(
+            "What are the current tuition and other fee amounts?", "NIRF-2025_ENGINEERING_SVCE.pdf",
+            "https://svce.edu.in/files/quick_links/nirf/2025/NIRF-2025_ENGINEERING_SVCE.pdf",
+            "The report contains financial totals and repeats Fees in the navigation."), 0)
+        self.assertLess(retrieval._intent_mismatch_penalty(
+            "What documents are required for admission?", "Admissions", "https://svce.edu.in/admission.php",
+            "Admission routes and EAPCET counselling."), 0)
+
     def test_hits_have_scores_and_coverage_and_original_fields(self):
         hits = self.mod.retrieve("What is the library borrowing period?", limit=3, mode="improved")
         self.assertTrue(hits)
@@ -468,6 +487,42 @@ class ResultShapeTests(_CorpusCase):
         hit["text"] = "MUTATED"
         again = self.mod.retrieve("library", limit=1, mode="improved")[0]
         self.assertNotEqual(again["text"], "MUTATED")
+
+    def test_website_location_intent_prefers_root_page(self):
+        with tmpdir() as d:
+            path = write_jsonl(d / "chunks.jsonl", [
+                {"chunk_id": "deep", "doc_id": "deep", "title": "SVCE Tirupati",
+                 "url": "https://svce.edu.in/aboutus.php", "text": "SVCE Tirupati official website information."},
+                {"chunk_id": "root", "doc_id": "root", "title": "SVCE Tirupati",
+                 "url": "https://svce.edu.in/", "text": "SVCE Tirupati official website information."},
+            ])
+            with serving(path) as mod:
+                hits = mod.retrieve("What is the official website for SVCE Tirupati?", limit=2, mode="improved")
+        self.assertEqual(hits[0]["url"], "https://svce.edu.in/")
+
+    def test_non_website_query_skips_website_url_parsing(self):
+        with tmpdir() as d:
+            path = write_jsonl(d / "chunks.jsonl", [
+                {"chunk_id": "library", "doc_id": "library", "title": "Library",
+                 "url": "https://svce.edu.in/library.php", "text": "Library borrowing information."},
+            ])
+            with serving(path) as mod:
+                with mock.patch.object(mod, "urlsplit") as parse_url:
+                    hits = mod.retrieve("library", limit=1, mode="improved")
+        self.assertEqual(hits[0]["chunk_id"], "library")
+        parse_url.assert_not_called()
+
+    def test_explicit_academic_year_prefers_matching_range(self):
+        with tmpdir() as d:
+            path = write_jsonl(d / "chunks.jsonl", [
+                {"chunk_id": "wrong", "doc_id": "wrong", "title": "Placement report",
+                 "url": "https://svce.edu.in/placements/2024-25", "text": "Placement report AY 2024-25; 2023 cohort."},
+                {"chunk_id": "right", "doc_id": "right", "title": "Placement report",
+                 "url": "https://svce.edu.in/placements/2023-24", "text": "Placement report AY 2023-24."},
+            ])
+            with serving(path) as mod:
+                hits = mod.retrieve("placement report 2023-24", limit=2, mode="improved")
+        self.assertEqual(hits[0]["chunk_id"], "right")
 
 
 class ModeSelectionTests(_CorpusCase):
@@ -517,6 +572,21 @@ class MetadataNormalisationTests(unittest.TestCase):
             retrieval._normalise_metadata(row)
         self.assertEqual((rows[0]["title"], rows[0]["url"], rows[0]["doc_id"]), ("Untitled", "", ""))
         self.assertEqual((rows[1]["title"], rows[1]["url"], rows[1]["doc_id"]), ("7", "https://x.test/m", "5"))
+
+    def test_literal_spaces_in_index_urls_match_percent_encoded_source_reference(self):
+        from evaluation.dataset import normalize_url
+        from evaluation.metrics import chunk_matches
+
+        expected = "https://svce.edu.in/crt7/7.1.7%20The%20Institution.pdf"
+        row = {
+            "url": " https://svce.edu.in/crt7/7.1.7 The Institution.pdf ",
+            "source_refs": [{"title": "Accessibility evidence", "url": "https://svce.edu.in/crt7/7.1.7 The Institution.pdf"}],
+        }
+        retrieval._normalise_metadata(row)
+
+        self.assertEqual(row["url"], expected)
+        self.assertEqual(row["source_refs"][0]["url"], expected)
+        self.assertTrue(chunk_matches(row, ("url", normalize_url(expected))))
 
 
 if __name__ == "__main__":

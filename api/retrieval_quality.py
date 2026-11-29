@@ -78,6 +78,26 @@ _DEGREE_SHORT_RE = re.compile(r"\b([bm])\s*\.\s*(e|a)\b\.?(?=\s|$|[,;:)])")
 _MULTI_DOT_RE = re.compile(r"\b(m\.b\.a|m\.c\.a|b\.b\.a|b\.c\.a|ph\.d)\b\.?")
 _SIMPLE_JOINS = ((re.compile(r"\be[\s\-]mail\b"), "email"), (re.compile(r"\bwi[\s\-]fi\b"), "wifi"))
 _URL_EXT = {"php", "html", "htm", "aspx", "asp", "jsp", "pdf", "docx", "doc", "www", "http", "https", "com", "in", "edu", "org", "net"}
+_ACADEMIC_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})\s*[-/\u2010-\u2015]\s*(\d{2}|20\d{2})(?!\d)")
+
+
+def extract_academic_years(text: str) -> tuple[str, ...]:
+    """Return explicit consecutive academic-year ranges found in text.
+
+    Two-digit end years are expanded only after checking that the range is
+    consecutive (for example, ``2023/24`` becomes ``2023-24``).
+    """
+    found: list[str] = []
+    for start_text, end_text in _ACADEMIC_YEAR_RE.findall(str(text)):
+        start = int(start_text)
+        end = int(end_text) if len(end_text) == 4 else (start // 100) * 100 + int(end_text)
+        if end != start + 1:
+            continue
+        suffix = f"{end % 100:02d}"
+        value = f"{start}-{suffix}"
+        if value not in found:
+            found.append(value)
+    return tuple(found)
 
 
 @dataclass(frozen=True)
@@ -202,6 +222,11 @@ DEFAULT_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("grievance", "complaint"),
     ("syllabus", "curriculum"),
     ("intake", "seat"),
+    # Common examination wording variants. These are lexical equivalences only;
+    # they do not assert that two notices share cohort, year, or policy scope.
+    ("timetable", "time table", "exam schedule", "examination schedule"),
+    ("revaluation", "re-evaluation", "re evaluation"),
+    ("recounting", "re-counting", "re counting"),
 )
 
 
@@ -319,7 +344,9 @@ class QualityIndex:
         body_ids: list[array] = []
         meta_ids: list[array] = []
         for chunk in chunks:
-            title, text, url = str(chunk.get("title", "")), str(chunk.get("text", "")), str(chunk.get("url", ""))
+            title, text = str(chunk.get("title", "")), str(chunk.get("text", ""))
+            raw_url = chunk.get("_retrieval_url_raw")
+            url = raw_url if isinstance(raw_url, str) else str(chunk.get("url", ""))
             if cfg.field_weighting:
                 body = tokenize(text, cfg)
                 meta = tokenize(title, cfg) + url_tokens(url, cfg)

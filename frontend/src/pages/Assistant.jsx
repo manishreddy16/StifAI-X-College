@@ -49,6 +49,20 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
   const plusRef = useRef(null);
   const lastRequestRef = useRef(null);
 
+  function recentUserContext(currentMessages) {
+    let remaining = 1200;
+    const selected = [];
+    for (const message of [...currentMessages].filter((item) => item.role === "user").slice(-4).reverse()) {
+      if (remaining <= 0) break;
+      const content = String(message.content || "").trim();
+      if (!content) continue;
+      const length = Math.min(500, remaining, content.length);
+      selected.push(content.slice(0, length));
+      remaining -= length;
+    }
+    return selected.reverse();
+  }
+
   useEffect(() => {
     let active = true;
     const refreshStatus = async () => {
@@ -158,6 +172,8 @@ export default function Assistant({ messages, setMessages, initial, clear, notif
       return;
     }
     const payload = { message: q };
+    const priorUserMessages = recentUserContext(messages);
+    if (priorUserMessages.length) payload.prior_user_messages = priorUserMessages;
     if (attachment?.text) {
       if (attachment.text.length > MAX_DOCUMENT_CHARS) {
         setNotice("This document is too long to send. No text was discarded; split it into smaller files and try again.");

@@ -301,6 +301,29 @@ class BuildFastIndexTests(TempIndexCase):
         self.assertTrue(self.live.is_file())
         self.assertTrue((self.reports / "fast_index_report.json").is_file())
 
+    def test_duplicate_passages_keep_one_scored_row_and_all_source_refs(self):
+        self.add_docs(2, text="The same SVCE Tirupati passage covers admissions and library hours. " * 30)
+        report = self.build()
+        rows = [json.loads(line) for line in self.live.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(report["unique_chunks_written"], len(rows))
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertEqual({ref["url"] for ref in row["source_refs"]},
+                             {"https://example.test/0", "https://example.test/1"})
+            self.assertEqual(row["url"], "https://example.test/0")  # same primary row
+        from api import retrieval_quality as quality
+        from rank_bm25 import BM25Okapi
+        baseline = [{key: value for key, value in row.items() if key != "source_refs"} for row in rows]
+        expected = quality.QualityIndex.build(baseline, BM25Okapi)
+        actual = quality.QualityIndex.build(rows, BM25Okapi)
+        query = "SVCE admissions library hours"
+        exp_scores = expected.base_scores(expected.analyze(query))
+        got_scores = actual.base_scores(actual.analyze(query))
+        self.assertEqual([row["chunk_id"] for row in baseline], [row["chunk_id"] for row in rows])
+        self.assertEqual(list(exp_scores), list(got_scores))
+        self.assertEqual(sorted(range(len(exp_scores)), key=lambda i: (-exp_scores[i], i)),
+                         sorted(range(len(got_scores)), key=lambda i: (-got_scores[i], i)))
+
     def test_no_source_documents_does_not_touch_live_index(self):
         self.add_docs(3)
         self.build()
@@ -337,6 +360,24 @@ class BuildFastIndexTests(TempIndexCase):
         with self.assertRaises(IndexValidationError):
             self.build()
         self.assertEqual(self.live.read_bytes(), before)
+
+    def test_active_inventory_excludes_removed_cached_documents(self):
+        self.add_docs(3)
+        report = self.build(active_urls={"https://example.test/1"})
+        rows = [json.loads(line) for line in self.live.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(rows)
+        self.assertEqual({row["url"] for row in rows}, {"https://example.test/1"})
+        self.assertTrue(report["active_sources_filter_enabled"])
+
+    def test_corrupt_cached_extraction_is_excluded(self):
+        self.add_docs(2)
+        corrupt_path = self.source / "d0.json"
+        corrupt = json.loads(corrupt_path.read_text(encoding="utf-8"))
+        corrupt["extraction_sha256"] = "0" * 64
+        corrupt_path.write_text(json.dumps(corrupt), encoding="utf-8")
+        self.build()
+        rows = [json.loads(line) for line in self.live.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({row["url"] for row in rows}, {"https://example.test/1"})
 
     def test_crash_mid_build_leaves_live_index_and_cleans_staging(self):
         self.add_docs(3)

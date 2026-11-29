@@ -63,7 +63,8 @@ def split_text(text):
     return chunks
 
 
-def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_options):
+def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls=None,
+                registry_sources=None, **publish_options):
     """Build chunks into a staging directory, then validate and publish.
 
     The live ``index_dir/chunks.jsonl`` is only replaced after the staged
@@ -75,6 +76,7 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
     report_dir = Path(report_dir or REPORT_DIR)
     report_dir.mkdir(parents=True, exist_ok=True)
 
+    active_set = set(active_urls) if active_urls is not None else None
     files = sorted(source_dir.glob("*.json"))
 
     if not files:
@@ -82,14 +84,16 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
 
     staging_dir = new_staging_dir(index_dir)
     chunks_path = staging_dir / CHUNKS_FILENAME
+    base_chunks_path = staging_dir / "base_chunks.jsonl"
     seen_chunks = set()
+    duplicate_refs = {}
     document_stats = []
     total_chunks = 0
     duplicate_chunks = 0
     empty_documents = 0
 
     try:
-        with chunks_path.open("w", encoding="utf-8") as output:
+        with base_chunks_path.open("w", encoding="utf-8") as output:
             for file in files:
                 try:
                     doc = json.loads(file.read_text(encoding="utf-8"))
@@ -97,7 +101,13 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
                     print(f"SKIP {file.name}: {exc}")
                     continue
 
-                text = clean_text(doc.get("text", ""))
+                raw_text = doc.get("text", "")
+                expected_extraction = doc.get("extraction_sha256")
+                if (not isinstance(raw_text, str) or
+                        (expected_extraction and hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != expected_extraction)):
+                    print(f"SKIP {file.name}: cached extraction checksum mismatch")
+                    continue
+                text = clean_text(raw_text)
 
                 if not text:
                     empty_documents += 1
@@ -106,6 +116,9 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
                 doc_id = doc.get("doc_id") or file.stem
                 url = doc.get("url", "")
                 title = doc.get("title", url or file.stem)
+
+                if active_set is not None and url not in active_set:
+                    continue
 
                 chunks = split_text(text)
                 written_for_document = 0
@@ -116,17 +129,41 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
                         normalized.encode("utf-8")
                     ).hexdigest()
 
+                    from api.source_registry import canonicalize_url
+                    try:
+                        canonical_url = canonicalize_url(url)
+                    except Exception:
+                        canonical_url = None
+                    binding = (registry_sources or {}).get(canonical_url) if canonical_url else None
+                    source_id = binding.get("source_id") if isinstance(binding, dict) else None
+                    registered_hash = binding.get("content_hash") if isinstance(binding, dict) else None
+                    academic_year = binding.get("academic_year") if isinstance(binding, dict) else None
+                    content_hash = doc.get("source_sha256")
+                    if (not isinstance(content_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", content_hash)
+                            or registered_hash != content_hash
+                            or not isinstance(source_id, str) or not source_id.strip()):
+                        source_id = None
+                        content_hash = None
+                    source_ref = {"doc_id": doc_id, "title": title, "url": url,
+                                  "canonical_url": canonical_url,
+                                  "source_id": source_id, "content_hash": content_hash,
+                                  "academic_year": academic_year}
                     if chunk_hash in seen_chunks:
                         duplicate_chunks += 1
+                        refs = duplicate_refs.setdefault(chunk_hash, [])
+                        if source_ref not in refs:
+                            refs.append(source_ref)
                         continue
-
-                    seen_chunks.add(chunk_hash)
 
                     record = {
                         "chunk_id": f"{doc_id}_{position:05d}",
                         "doc_id": doc_id,
                         "title": title,
                         "url": url,
+                        "canonical_url": canonical_url,
+                        "source_id": source_id,
+                        "content_hash": content_hash,
+                        "academic_year": academic_year,
                         "content_type": doc.get("content_type", ""),
                         "verification_status": doc.get(
                             "verification_status", "NEEDS_VERIFICATION"
@@ -134,12 +171,10 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
                         "text": chunk,
                     }
 
-                    output.write(
-                        json.dumps(record, ensure_ascii=False) + "\n"
-                    )
-
+                    seen_chunks.add(chunk_hash)
                     total_chunks += 1
                     written_for_document += 1
+                    output.write(json.dumps(record, ensure_ascii=False) + "\n")
 
                 document_stats.append({
                     "doc_id": doc_id,
@@ -159,6 +194,25 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
         discard_staging(staging_dir)
         raise
 
+    # Rows stream to staging during the first pass. Only duplicate provenance
+    # stays in memory; a second pass adds references without retaining all row
+    # dictionaries or changing first-seen BM25 ordering.
+    try:
+        with base_chunks_path.open("r", encoding="utf-8") as source, \
+             chunks_path.open("w", encoding="utf-8") as output:
+            for line in source:
+                record = json.loads(line)
+                normalized = re.sub(r"\s+", " ", record["text"]).strip().casefold()
+                chunk_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                primary = {key: record.get(key, "") for key in
+                           ("doc_id", "title", "url", "canonical_url", "source_id", "content_hash", "academic_year")}
+                record["source_refs"] = [primary, *duplicate_refs.get(chunk_hash, [])]
+                output.write(json.dumps(record, ensure_ascii=False) + "\n")
+        base_chunks_path.unlink()
+    except BaseException:
+        discard_staging(staging_dir)
+        raise
+
     report = {
         "source_directory": str(source_dir),
         "documents_found": len(files),
@@ -170,6 +224,7 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
         "chunk_overlap_characters": CHUNK_OVERLAP,
         "index_file": str(index_dir / CHUNKS_FILENAME),
         "documents": document_stats,
+        "active_sources_filter_enabled": active_set is not None,
     }
 
     options = {**settings_from_env(), **publish_options}
@@ -197,12 +252,18 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, **publish_opti
         published_at=result.published_at,
         previous_chunks=result.previous_chunks,
         backup=result.backup,
+        sha256=result.sha256,
     )
     report_path = report_dir / "fast_index_report.json"
-    report_path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        report_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        # The index is already atomically published and verified; an ancillary
+        # report-file problem must not hide its PublishResult from the caller.
+        report["report_write_warning"] = "The index report could not be written."
     return report
 
 

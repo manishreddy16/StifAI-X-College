@@ -50,7 +50,11 @@ export default function Auth({ mode, navigate, route, notify }) {
     setFormError("");
     const e = validate();
     setErrors(e);
-    if (Object.keys(e).length) return;
+    if (Object.keys(e).length) {
+      const formElement = event.currentTarget;
+      window.requestAnimationFrame(() => formElement.querySelector('[aria-invalid="true"]')?.focus());
+      return;
+    }
     setBusy(true);
     try {
       let user;

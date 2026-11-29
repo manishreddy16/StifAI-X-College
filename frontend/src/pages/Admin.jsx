@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, ClipboardList, Inbox, LayoutDashboard, Loader2, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, ClipboardList, ExternalLink, FileText, Inbox, LayoutDashboard, Loader2, Plus, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { api, qs } from "../lib/api.js";
 import { useAuth } from "../lib/auth.jsx";
 import { formatDate, STATUSES, STATUS_LABELS, waitingLabel } from "../lib/format.js";
@@ -18,12 +18,13 @@ const NAV = [
   { to: "admin", label: "Overview", icon: LayoutDashboard },
   { to: "admin/enquiries", label: "Enquiries", icon: ClipboardList },
   { to: "admin/programmes", label: "Programmes", icon: BookOpen },
+  { to: "admin/sources", label: "Sources", icon: FileText },
 ];
 
 export default function Admin({ route, navigate, notify }) {
   const { user } = useAuth();
   const [section, id] = route.parts;
-  const current = section === "enquiries" ? "admin/enquiries" : section === "programmes" ? "admin/programmes" : "admin";
+  const current = section === "enquiries" ? "admin/enquiries" : section === "programmes" ? "admin/programmes" : section === "sources" ? "admin/sources" : "admin";
   const go = (t) => (e) => { e.preventDefault(); navigate(t); };
 
   let body;
@@ -31,6 +32,8 @@ export default function Admin({ route, navigate, notify }) {
   else if (section === "enquiries" && id) body = <EnquiryDetail id={id} route={route} navigate={navigate} notify={notify} />;
   else if (section === "enquiries") body = <EnquiryList key={JSON.stringify(route.params)} route={route} navigate={navigate} />;
   else if (section === "programmes") body = <Programmes notify={notify} />;
+  else if (section === "sources" && id) body = <SourceDetail id={id} navigate={navigate} notify={notify} />;
+  else if (section === "sources") body = <SourceRegistry navigate={navigate} />;
   else body = <EmptyState icon={Inbox} title="Page not found">That admin page does not exist.</EmptyState>;
 
   return (
@@ -403,6 +406,216 @@ function Programmes({ notify }) {
           </ul>
         </>
       )}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ Source registry */
+const SOURCE_STATUSES = ["OFFICIAL_UNVERIFIED", "VERIFIED", "OUTDATED", "CONFLICTING", "REJECTED"];
+const SOURCE_TRANSITIONS = {
+  OFFICIAL_UNVERIFIED: ["VERIFIED", "OUTDATED", "CONFLICTING", "REJECTED"],
+  VERIFIED: ["OFFICIAL_UNVERIFIED", "OUTDATED", "CONFLICTING", "REJECTED"],
+  OUTDATED: ["OFFICIAL_UNVERIFIED", "CONFLICTING", "REJECTED"],
+  CONFLICTING: ["VERIFIED", "OUTDATED", "REJECTED", "OFFICIAL_UNVERIFIED"],
+  REJECTED: ["OFFICIAL_UNVERIFIED"],
+};
+const SOURCE_ACTIONS = {
+  VERIFIED: "verify", OUTDATED: "outdated", CONFLICTING: "conflict",
+  REJECTED: "reject", OFFICIAL_UNVERIFIED: "reopen",
+};
+const sourceLabel = (status) => status?.replaceAll("_", " ").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase()) || "Unknown";
+const safeSourceUrl = (value) => {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && ["svce.edu.in", "www.svce.edu.in"].includes(url.hostname.toLowerCase()) ? url.href : "";
+  } catch { return ""; }
+};
+
+function SourceRegistry({ navigate }) {
+  const call = useAdminApi();
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [active, setActive] = useState("");
+  const [page, setPage] = useState(1);
+
+  const load = useCallback(() => {
+    setError("");
+    setData(null);
+    call(`/api/v1/admin/sources${qs({ status, active: active === "" ? undefined : active, page, page_size: 20 })}`)
+      .then(setData).catch((err) => setError(err.message));
+  }, [active, call, page, status]);
+  useEffect(load, [load]);
+
+  const pages = Math.max(1, Math.ceil((data?.total || 0) / 20));
+  return (
+    <>
+      <PageHead eyebrow="Administration" title="Source registry" actions={
+        <button type="button" className="btn btn--secondary btn--sm" onClick={load}><RefreshCw size={16} /> Refresh</button>
+      }>Review SVCE source records and their recorded approval history.</PageHead>
+      <Alert kind="info" title="Review status and serving eligibility are separate">
+        Production retrieval enforces registry eligibility. Only chunks with matching provenance for an active, verified source are eligible; discovery alone does not verify a source.
+      </Alert>
+      <div className="source-filters" aria-label="Filter source records">
+        <Field label="Review status" as="select" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+          <option value="">All statuses</option>
+          {SOURCE_STATUSES.map((item) => <option key={item} value={item}>{sourceLabel(item)}</option>)}
+        </Field>
+        <Field label="Activity" as="select" value={active} onChange={(event) => { setActive(event.target.value); setPage(1); }}>
+          <option value="">All sources</option>
+          <option value="true">Active</option>
+          <option value="false">Inactive</option>
+        </Field>
+      </div>
+      {error && <><Alert kind="error" title="Could not load source records">{error}</Alert><button type="button" className="btn btn--secondary btn--sm" onClick={load}><RefreshCw size={16} /> Try again</button></>}
+      {!data && !error && <Spinner label="Loading source records…" />}
+      {data && data.items.length === 0 && <div className="card pad"><EmptyState icon={FileText} title="No source records match">Try another status or activity filter.</EmptyState></div>}
+      {data && data.items.length > 0 && (
+        <>
+          <ul className="source-list" aria-label="Source records">
+            {data.items.map((source) => {
+              const officialUrl = safeSourceUrl(source.canonical_url);
+              return (
+                <li className="card source-card" key={source.source_id}>
+                <div className="source-card-head">
+                  <div className="source-card-title">
+                    <h2><a className="text-link" href={`#admin/sources/${encodeURIComponent(source.source_id)}`} onClick={(event) => { event.preventDefault(); navigate(`admin/sources/${encodeURIComponent(source.source_id)}`); }}>{source.page_title || "Untitled source"}</a></h2>
+                    {officialUrl ? <a className="source-url" href={officialUrl} target="_blank" rel="noopener noreferrer">{officialUrl}<ExternalLink size={14} aria-hidden="true" /></a> : <span className="muted small">No valid official SVCE URL</span>}
+                  </div>
+                  <span className={`badge source-badge source-badge--${source.verification_status?.toLowerCase()}`}>{sourceLabel(source.verification_status)}</span>
+                </div>
+                <div className="registry-source-meta">
+                  <span>{source.source_category}</span>
+                  <span>{source.is_active ? "Active" : "Inactive"}</span>
+                  {source.academic_year && <span>{source.academic_year}</span>}
+                  <span>Checked {formatDate(source.last_successfully_checked_at, false)}</span>
+                </div>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="pager">
+            <span className="muted small">{data.total} source{data.total === 1 ? "" : "s"} · Page {data.page} of {pages}</span>
+            <div>
+              <button type="button" className="icon-btn" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} aria-label="Previous source page"><ChevronLeft size={18} /></button>
+              <button type="button" className="icon-btn" disabled={page >= pages} onClick={() => setPage((value) => value + 1)} aria-label="Next source page"><ChevronRight size={18} /></button>
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+function SourceDetail({ id, navigate, notify }) {
+  const call = useAdminApi();
+  const [source, setSource] = useState(null);
+  const [error, setError] = useState("");
+  const [target, setTarget] = useState("");
+  const [notes, setNotes] = useState("");
+  const [academicYear, setAcademicYear] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [fieldError, setFieldError] = useState("");
+
+  const load = useCallback(() => {
+    setError("");
+    call(`/api/v1/admin/sources/${encodeURIComponent(id)}`).then((result) => setSource(result.source)).catch((err) => setError(err.message));
+  }, [call, id]);
+  useEffect(load, [load]);
+
+  async function submitReview(event) {
+    event.preventDefault();
+    setReviewError(""); setFieldError("");
+    if (!target) { setFieldError("Choose a review decision."); return; }
+    if (!notes.trim()) { setFieldError(target === "VERIFIED" ? "Evidence notes are required to verify a source." : "A reason is required for this decision."); return; }
+    const confirmText = target === "VERIFIED"
+      ? "Record this source as verified? Confirm that you checked the original SVCE source and recorded the supporting evidence."
+      : `Record “${sourceLabel(target)}” for this SVCE source?`;
+    if (!window.confirm(confirmText)) return;
+
+    const body = target === "VERIFIED"
+      ? { evidence_notes: notes.trim(), academic_year: academicYear.trim() || null }
+      : { reason: notes.trim(), academic_year: academicYear.trim() || null };
+    setBusy(true);
+    try {
+      await call(`/api/v1/admin/sources/${encodeURIComponent(id)}/${SOURCE_ACTIONS[target]}`, { method: "POST", body });
+      notify("Source review decision recorded.");
+      setTarget(""); setNotes(""); setAcademicYear("");
+      load();
+    } catch (err) {
+      setReviewError(err.message);
+      setFieldError(err.fields?.evidence_notes || err.fields?.reason || err.fields?.status || "");
+    } finally { setBusy(false); }
+  }
+
+  if (error) return <><PageHead eyebrow="Source registry" title="Source record" actions={<button type="button" className="btn btn--secondary btn--sm" onClick={() => navigate("admin/sources")}><ArrowLeft size={16} /> All sources</button>} /><Alert kind="error" title="Could not load source record">{error}</Alert></>;
+  if (!source) return <Spinner label="Loading source record…" />;
+
+  const transitions = SOURCE_TRANSITIONS[source.verification_status] || [];
+  const officialUrl = safeSourceUrl(source.canonical_url);
+  const noteLabel = target === "VERIFIED" ? "Evidence checked" : target === "OFFICIAL_UNVERIFIED" ? "Reopen reason" : "Reason for decision";
+  return (
+    <>
+      <PageHead eyebrow="Source registry" title={source.page_title || "Untitled source"} actions={
+        <button type="button" className="btn btn--secondary btn--sm" onClick={() => navigate("admin/sources")}><ArrowLeft size={16} /> All sources</button>
+      }>{source.source_category} · {source.is_active ? "Active" : "Inactive"}</PageHead>
+      <Alert kind="info" title="A registry decision does not update the served index">
+        Eligibility is checked against both the registry snapshot and live record. A review decision alone does not add or verify provenance on indexed chunks.
+      </Alert>
+      <section className="card pad" aria-labelledby="source-record-heading">
+        <h2 id="source-record-heading" className="h-sm">Source details</h2>
+        <dl className="kv source-kv">
+          <div><dt>Status</dt><dd><span className={`badge source-badge source-badge--${source.verification_status.toLowerCase()}`}>{sourceLabel(source.verification_status)}</span></dd></div>
+          <div><dt>Academic year</dt><dd>{source.academic_year || "Not recorded"}</dd></div>
+          <div><dt>Last checked</dt><dd>{formatDate(source.last_successfully_checked_at)}</dd></div>
+          <div><dt>Content changed</dt><dd>{formatDate(source.last_content_change_at)}</dd></div>
+          <div><dt>Reviewed</dt><dd>{formatDate(source.reviewed_at)}</dd></div>
+          <div><dt>Reviewer</dt><dd className="break">{source.reviewer_email || "Not recorded"}</dd></div>
+          <div className="source-detail-url"><dt>Official SVCE URL</dt><dd>{officialUrl ? <a className="text-link source-url" href={officialUrl} target="_blank" rel="noopener noreferrer">{officialUrl}<ExternalLink size={14} aria-hidden="true" /></a> : <span className="muted">No valid official SVCE URL</span>}</dd></div>
+          <div className="source-detail-hash"><dt>Content SHA-256</dt><dd className="break"><code>{source.content_hash || "Not recorded"}</code></dd></div>
+          <div className="source-detail-notes"><dt>Evidence notes</dt><dd className="msg-box">{source.evidence_notes || "No verification evidence recorded."}</dd></div>
+          <div className="source-detail-notes"><dt>Decision reason</dt><dd className="msg-box">{source.reason || "No reason recorded."}</dd></div>
+        </dl>
+      </section>
+
+      {transitions.length > 0 && (
+        <form className="card pad source-review" onSubmit={submitReview} aria-labelledby="source-review-heading">
+          <h2 id="source-review-heading" className="h-sm">Record a review decision</h2>
+          <p className="small muted">Check the original SVCE page or document before recording a decision. Changes are retained in review history.</p>
+          {reviewError && <Alert kind="error" title="Decision was not recorded">{reviewError}</Alert>}
+          <Field label="Decision" as="select" value={target} onChange={(event) => { setTarget(event.target.value); setFieldError(""); }} error={fieldError && !target ? fieldError : ""}>
+            <option value="">Choose a decision…</option>
+            {transitions.map((item) => <option key={item} value={item}>{item === "OFFICIAL_UNVERIFIED" ? "Reopen for review" : sourceLabel(item)}</option>)}
+          </Field>
+          {target && <>
+            <Field as="textarea" rows={4} label={noteLabel} value={notes} onChange={(event) => { setNotes(event.target.value); setFieldError(""); }} error={fieldError && target ? fieldError : ""} required maxLength={target === "VERIFIED" ? 10000 : 5000}
+              hint={target === "VERIFIED" ? "Describe the official source and specific evidence checked. Do not approve based on domain ownership alone." : "Record why this status is appropriate."} />
+            <Field label="Academic year (optional)" value={academicYear} onChange={(event) => setAcademicYear(event.target.value)} minLength={4} maxLength={20} placeholder="For example, 2026-27" />
+          </>}
+          <button type="submit" className="btn btn--primary btn--sm" disabled={busy || !target}>{busy ? <><Loader2 size={16} className="spin" /> Saving…</> : <><ShieldCheck size={16} /> Record decision</>}</button>
+        </form>
+      )}
+
+      <section className="card pad" aria-labelledby="source-history-heading">
+        <h2 id="source-history-heading" className="h-sm">Review history</h2>
+        {source.history.length === 0 ? <p className="muted">No review actions are recorded.</p> : (
+          <div className="table-wrap">
+            <table className="table source-history-table">
+              <thead><tr><th scope="col">Date</th><th scope="col">Action</th><th scope="col">Status</th><th scope="col">Reviewer</th><th scope="col">Notes</th></tr></thead>
+              <tbody>{source.history.map((item) => (
+                <tr key={item.id}>
+                  <td data-label="Date">{formatDate(item.created_at)}</td>
+                  <td data-label="Action">{sourceLabel(item.action)}</td>
+                  <td data-label="Status">{item.from_status ? `${sourceLabel(item.from_status)} → ` : ""}{sourceLabel(item.to_status)}</td>
+                  <td data-label="Reviewer" className="break">{item.reviewer_email || "System"}</td>
+                  <td data-label="Notes" className="source-history-notes">{item.notes || "—"}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </>
   );
 }

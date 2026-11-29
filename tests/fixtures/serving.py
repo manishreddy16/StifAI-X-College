@@ -22,7 +22,8 @@ def serving(chunks_path: Path, *, old_path: Path | None = None):
     """Serve ``chunks_path`` as the fast index (and ``old_path`` as the fallback index)."""
     none_path = Path(chunks_path).with_name("__no_such_index__.jsonl")
     with mock.patch.object(retrieval, "FAST_CHUNKS_PATH", Path(chunks_path)), \
-            mock.patch.object(retrieval, "OLD_CHUNKS_PATH", Path(old_path) if old_path else none_path):
+            mock.patch.object(retrieval, "OLD_CHUNKS_PATH", Path(old_path) if old_path else none_path), \
+            mock.patch.object(retrieval, "ROOT", Path(chunks_path).parent):
         retrieval._reset_state_for_tests()
         try:
             yield retrieval

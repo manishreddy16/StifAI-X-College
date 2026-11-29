@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from api import db
 
@@ -14,7 +15,7 @@ class DatabaseBoundaryTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.path = str(Path(self.temp_dir.name) / "boundary.db")
-        self.assertEqual(db.init_db(self.path), [1])
+        self.assertEqual(db.init_db(self.path), [1, 2])
         self.conn = db.connect(self.path)
         self.addCleanup(self.conn.close)
 
@@ -56,7 +57,23 @@ class DatabaseBoundaryTests(unittest.TestCase):
         )}
         self.assertTrue({"roles", "users", "sessions", "programmes", "enquiries", "schema_migrations"} <= tables)
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-        self.assertEqual([row[0] for row in self.conn.execute("SELECT version FROM schema_migrations")], [1])
+        self.assertEqual([row[0] for row in self.conn.execute("SELECT version FROM schema_migrations")], [1, 2])
+
+    def test_failed_additive_migration_rolls_back_and_can_be_retried(self):
+        migration_path = str(Path(self.temp_dir.name) / "migration-failure.db")
+        with mock.patch.object(db, "MIGRATIONS", [db.MIGRATIONS[0]]):
+            self.assertEqual(db.init_db(migration_path), [1])
+        broken = [db.MIGRATIONS[0], (2, ["CREATE TABLE migration_rollback_probe (id INTEGER)", "THIS IS NOT VALID SQL;"])]
+        with mock.patch.object(db, "MIGRATIONS", broken):
+            with self.assertRaises(Exception):
+                db.init_db(migration_path)
+        conn = db.connect(migration_path)
+        self.addCleanup(conn.close)
+        self.assertIsNone(conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='migration_rollback_probe'"
+        ).fetchone())
+        self.assertEqual([row[0] for row in conn.execute("SELECT version FROM schema_migrations")], [1])
+        self.assertEqual(db.init_db(migration_path), [2])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -21,11 +22,12 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = ROOT / "data"
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
+SUPPORTED_MANIFEST_VERSIONS = frozenset({1, MANIFEST_VERSION})
 ALLOWED_DIRECTORIES = frozenset({
-    "index", "index_fast", "raw", "raw_fast", "processed", "processed_fast", "sources",
+    "index", "index_fast", "raw", "raw_fast", "processed", "processed_fast", "sources", "source_registry",
 })
-ALLOWED_ROOT_FILES = frozenset({"sitemap_urls.txt", "fast_discovered_urls.txt"})
+ALLOWED_ROOT_FILES = frozenset({"sitemap_urls.txt", "fast_discovered_urls.txt", "fast_active_sources.json"})
 MAX_MANIFEST_FILES = 100_000
 
 _LOGGER = logging.getLogger("api.artifact_storage")
@@ -121,6 +123,8 @@ class S3ArtifactStorage:
             len(parsed.parts) == 1 and parsed.parts[0] in ALLOWED_ROOT_FILES
         ):
             raise StorageError("Artifact manifest contains a path outside the allowed knowledge data.")
+        if parsed.parts[0] == "source_registry" and parsed.as_posix() != "source_registry/snapshot.json":
+            raise StorageError("Only the versioned source-registry snapshot may be stored as an artifact.")
         if any(part in {".staging", ".publish.lock"} for part in parsed.parts):
             raise StorageError("Artifact manifest contains a temporary path.")
         suffix = parsed.name.lower()
@@ -128,7 +132,11 @@ class S3ArtifactStorage:
             raise StorageError("Database files are not supported as stored artifacts.")
         return parsed
 
-    def _collect_local_files(self) -> list[tuple[str, Path, int, str]]:
+    def _collect_local_files(self, additional_files: dict[str, Path] | None = None) -> list[tuple[str, Path, int, str]]:
+        additional_files = additional_files or {}
+        normalized_additional: dict[str, Path] = {}
+        for relative, path in additional_files.items():
+            normalized_additional[self._allowed_path(relative).as_posix()] = Path(path)
         files: list[tuple[str, Path, int, str]] = []
         try:
             for directory in sorted(ALLOWED_DIRECTORIES):
@@ -139,6 +147,8 @@ class S3ArtifactStorage:
                     if not path.is_file() or path.is_symlink():
                         continue
                     relative = path.relative_to(self.data_root).as_posix()
+                    if relative in normalized_additional:
+                        continue
                     try:
                         self._allowed_path(relative)
                     except StorageError:
@@ -150,6 +160,11 @@ class S3ArtifactStorage:
                 if path.is_file() and not path.is_symlink():
                     size, digest = _file_digest(path)
                     files.append((name, path, size, digest))
+            for relative, path in sorted(normalized_additional.items()):
+                if not path.is_file() or path.is_symlink():
+                    raise StorageError("A required staged knowledge artifact is missing.")
+                size, digest = _file_digest(path)
+                files.append((relative, path, size, digest))
         except OSError:
             raise StorageError("Could not read local knowledge artifacts.") from None
         if not files:
@@ -161,48 +176,75 @@ class S3ArtifactStorage:
         return files
 
     def publish_local(self, *, allow_initial: bool = False) -> dict[str, Any]:
-        """Upload an immutable generation; switch the active manifest only after all uploads."""
+        """Publish the index and matching source snapshot, then atomically switch the manifest."""
         from api import db
 
         if db.database_backend() != "postgres":
             raise StorageError("Shared artifact publication requires the configured PostgreSQL backend.")
-        local_files = self._collect_local_files()
         generation = uuid.uuid4().hex
         generation_prefix = f"{self.prefix}/generations/{generation}"
         entries: list[dict[str, Any]] = []
         total_bytes = 0
-        # Hold the advisory lock through generation upload and manifest switch,
-        # preventing concurrent writers from activating stale local snapshots.
-        with db.session() as conn:
-            with db.transaction(conn):
-                conn.lock_key("stif-campus-ai:artifact-manifest")
-                if self._manifest_is_missing():
-                    if not allow_initial or self._current_generation is not None:
-                        raise StorageError("No active artifact generation exists; seed it explicitly first.")
-                    current = None
-                else:
-                    current, _ = self._load_manifest()
-                if current != self._current_generation:
-                    raise StorageError("The active artifact generation changed; synchronize before publishing.")
-                for relative, path, size, digest in local_files:
-                    key = f"{generation_prefix}/{relative}"
-                    self._client_call("upload", lambda path=path, key=key: self._client.upload_file(
-                        str(path), self.bucket, key,
-                    ))
-                    current_size, current_digest = _file_digest(path)
-                    if current_size != size or current_digest != digest:
-                        raise StorageError("A knowledge artifact changed during publication; retry after indexing is idle.")
-                    total_bytes += size
-                    entries.append({"path": relative, "key": key, "size": size, "sha256": digest})
-                manifest = {"version": MANIFEST_VERSION, "generation": generation, "files": entries}
-                body = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                self._client_call("activate_generation", lambda: self._client.put_object(
-                    Bucket=self.bucket, Key=self.active_key, Body=body, ContentType="application/json",
-                ))
-                self._current_generation = generation
+        stage_root = self.data_root / ".staging"
+        stage_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"r2-{generation}-", dir=stage_root) as temp_dir:
+            snapshot_path = Path(temp_dir) / "snapshot.json"
+            # The shared lock covers source export, local file collection, upload,
+            # read-back verification, and the final active-manifest switch.
+            with db.session() as conn:
+                with db.transaction(conn):
+                    conn.lock_key("stif-campus-ai:artifact-manifest")
+                    previous_manifest = None
+                    if self._manifest_is_missing():
+                        if not allow_initial or self._current_generation is not None:
+                            raise StorageError("No active artifact generation exists; seed it explicitly first.")
+                        current = None
+                    else:
+                        previous_manifest = self._read_manifest_body()
+                        current, _ = self._parse_manifest(previous_manifest)
+                    if current != self._current_generation:
+                        raise StorageError("The active artifact generation changed; synchronize before publishing.")
+
+                    snapshot = self._registry_snapshot(conn, generation)
+                    snapshot_path.write_text(json.dumps(snapshot, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+                    local_files = self._collect_local_files({"source_registry/snapshot.json": snapshot_path})
+                    for relative, path, size, digest in local_files:
+                        key = f"{generation_prefix}/{relative}"
+                        self._client_call("upload", lambda path=path, key=key: self._client.upload_file(
+                            str(path), self.bucket, key,
+                        ))
+                        current_size, current_digest = _file_digest(path)
+                        if current_size != size or current_digest != digest:
+                            raise StorageError("A knowledge artifact changed during publication; retry after indexing is idle.")
+                        total_bytes += size
+                        entries.append({"path": relative, "key": key, "size": size, "sha256": digest})
+
+                    required = {item["path"]: item for item in entries}
+                    index_entry = next((item for path, item in required.items()
+                                        if path in {"index/chunks.jsonl", "index_fast/chunks.jsonl"}), None)
+                    registry_entry = required.get("source_registry/snapshot.json")
+                    if index_entry is None or registry_entry is None:
+                        raise StorageError("The generation is missing a required index or registry snapshot.")
+                    self._verify_remote_entry(index_entry)
+                    snapshot_bytes = self._verify_remote_entry(registry_entry, collect=True)
+                    self._validate_registry_snapshot(snapshot_bytes or b"", generation)
+
+                    manifest = {"version": MANIFEST_VERSION, "generation": generation, "files": entries}
+                    body = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    try:
+                        self._client_call("activate_generation", lambda: self._client.put_object(
+                            Bucket=self.bucket, Key=self.active_key, Body=body, ContentType="application/json",
+                        ))
+                        active_generation, _ = self._load_manifest()
+                        if active_generation != generation:
+                            raise StorageError("The newly published generation could not be confirmed as active.")
+                    except Exception:
+                        self._restore_previous_manifest(previous_manifest)
+                        raise StorageError("Could not safely activate the complete knowledge generation.") from None
+                    self._current_generation = generation
         return {"backend": "r2", "generation": generation, "files": len(entries), "bytes": total_bytes}
 
-    def _load_manifest(self) -> tuple[str, list[_ManifestFile]]:
+    def _read_manifest_body(self) -> bytes:
         response = self._client_call("read_manifest", lambda: self._client.get_object(
             Bucket=self.bucket, Key=self.active_key,
         ))
@@ -212,6 +254,12 @@ class S3ArtifactStorage:
         finally:
             if body is not None:
                 body.close()
+        return raw
+
+    def _load_manifest(self) -> tuple[str, list[_ManifestFile]]:
+        return self._parse_manifest(self._read_manifest_body())
+
+    def _parse_manifest(self, raw: bytes) -> tuple[str, list[_ManifestFile]]:
         try:
             manifest = json.loads(raw)
         except (TypeError, ValueError):
@@ -220,7 +268,8 @@ class S3ArtifactStorage:
             raise StorageError("The active knowledge-artifact manifest is invalid.")
         generation = manifest.get("generation")
         files = manifest.get("files")
-        if (manifest.get("version") != MANIFEST_VERSION or not isinstance(generation, str)
+        version = manifest.get("version")
+        if (version not in SUPPORTED_MANIFEST_VERSIONS or not isinstance(generation, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", generation) or not isinstance(files, list)
                 or len(files) > MAX_MANIFEST_FILES):
             raise StorageError("The active knowledge-artifact manifest is invalid.")
@@ -241,7 +290,139 @@ class S3ArtifactStorage:
             entries.append(_ManifestFile(relative, key, size, digest))
         if not any(item.path in {"index/chunks.jsonl", "index_fast/chunks.jsonl"} for item in entries):
             raise StorageError("The active generation does not contain a retrieval index.")
+        if version >= 2:
+            registry = [item for item in entries if item.path == "source_registry/snapshot.json"]
+            if len(registry) != 1:
+                raise StorageError("The active generation is missing its required source-registry snapshot.")
+            snapshot_bytes = self._verify_remote_entry(registry[0], collect=True)
+            self._validate_registry_snapshot(snapshot_bytes or b"", generation)
         return generation, entries
+
+    @staticmethod
+    def _registry_snapshot(conn: Any, generation: str) -> dict[str, Any]:
+        from api import db
+
+        rows = conn.execute(
+            """SELECT source_id, canonical_url, institution_scope, source_category, academic_year,
+                      content_hash, verification_status, is_active
+               FROM source_registry ORDER BY canonical_url"""
+        ).fetchall()
+        sources = [{
+            "source_id": row["source_id"],
+            "canonical_url": row["canonical_url"],
+            "institution_scope": row["institution_scope"],
+            "source_category": row["source_category"],
+            "academic_year": row["academic_year"],
+            "content_hash": row["content_hash"],
+            "verification_status": row["verification_status"],
+            "is_active": bool(row["is_active"]),
+        } for row in rows]
+        return {"version": 1, "generation": generation, "created_at": db.iso(db.utcnow()), "sources": sources}
+
+    @staticmethod
+    def _validate_registry_snapshot(raw: bytes, expected_generation: str) -> dict[str, Any]:
+        try:
+            snapshot = json.loads(raw)
+        except (TypeError, ValueError):
+            raise StorageError("The generation source-registry snapshot is invalid.") from None
+        if (not isinstance(snapshot, dict) or snapshot.get("version") != 1
+                or snapshot.get("generation") != expected_generation
+                or not isinstance(snapshot.get("created_at"), str)
+                or not isinstance(snapshot.get("sources"), list)):
+            raise StorageError("The generation source-registry snapshot does not match its index generation.")
+        seen_ids: set[str] = set()
+        seen_urls: set[str] = set()
+        allowed_statuses = {"OFFICIAL_UNVERIFIED", "VERIFIED", "OUTDATED", "CONFLICTING", "REJECTED"}
+        for source in snapshot["sources"]:
+            if (not isinstance(source, dict) or not isinstance(source.get("source_id"), str)
+                    or not isinstance(source.get("canonical_url"), str)
+                    or not source["source_id"] or not source["canonical_url"].startswith("https://svce.edu.in/")
+                    or source.get("institution_scope") != "SVCE_TIRUPATI"
+                    or not isinstance(source.get("source_category"), str)
+                    or (source.get("academic_year") is not None and not isinstance(source.get("academic_year"), str))
+                    or (source.get("content_hash") is not None
+                        and (not isinstance(source.get("content_hash"), str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", source["content_hash"])))
+                    or source.get("verification_status") not in allowed_statuses
+                    or not isinstance(source.get("is_active"), bool)
+                    or source["source_id"] in seen_ids or source["canonical_url"] in seen_urls):
+                raise StorageError("The generation source-registry snapshot contains invalid source records.")
+            seen_ids.add(source["source_id"])
+            seen_urls.add(source["canonical_url"])
+        return snapshot
+
+    def _write_local_generation_marker(self, generation: str, entries: list[_ManifestFile]) -> None:
+        """Bind the local materialized index and snapshot to their remote generation."""
+        index = next((item for item in entries if item.path in {"index_fast/chunks.jsonl", "index/chunks.jsonl"}), None)
+        snapshot = next((item for item in entries if item.path == "source_registry/snapshot.json"), None)
+        if index is None:
+            raise OSError("The active artifact generation has no retrieval index.")
+        marker = {
+            "version": 1,
+            "generation": generation,
+            "index_path": index.path,
+            "index_sha256": index.sha256,
+            "snapshot_sha256": snapshot.sha256 if snapshot is not None else None,
+        }
+        target = self.data_root / ".active_artifact_generation.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temp.write_text(json.dumps(marker, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            os.replace(temp, target)
+        finally:
+            try:
+                temp.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _verify_remote_entry(self, item: _ManifestFile | dict[str, Any], *, collect: bool = False) -> bytes | None:
+        if isinstance(item, dict):
+            key, expected_size, expected_digest = item["key"], item["size"], item["sha256"]
+        else:
+            key, expected_size, expected_digest = item.key, item.size, item.sha256
+        response = self._client_call("verify_upload", lambda: self._client.get_object(Bucket=self.bucket, Key=key))
+        body = response.get("Body")
+        digest = hashlib.sha256()
+        size = 0
+        collected: list[bytes] | None = [] if collect else None
+        try:
+            while True:
+                block = body.read(1024 * 1024)
+                if not block:
+                    break
+                size += len(block)
+                digest.update(block)
+                if collected is not None:
+                    collected.append(block)
+        finally:
+            if body is not None:
+                body.close()
+        if size != expected_size or digest.hexdigest() != expected_digest:
+            raise StorageError("A published knowledge artifact failed its remote integrity check.")
+        return b"".join(collected) if collected is not None else None
+
+    def _restore_previous_manifest(self, previous_manifest: bytes | None) -> None:
+        try:
+            if previous_manifest is None:
+                self._client_call("rollback_initial_generation", lambda: self._client.delete_object(
+                    Bucket=self.bucket, Key=self.active_key,
+                ))
+                if not self._manifest_is_missing():
+                    raise StorageError("Initial artifact activation rollback could not be confirmed.")
+                self._current_generation = None
+                return
+            self._client_call("rollback_generation", lambda: self._client.put_object(
+                Bucket=self.bucket, Key=self.active_key, Body=previous_manifest, ContentType="application/json",
+            ))
+            generation, _ = self._load_manifest()
+            prior = json.loads(previous_manifest).get("generation")
+            if generation != prior:
+                raise StorageError("Artifact generation rollback could not be confirmed.")
+            self._current_generation = generation
+        except Exception:
+            _LOGGER.error("Could not confirm restoration of the previous artifact generation.")
+            raise StorageError("Could not confirm restoration of the previous artifact generation.") from None
 
     def materialize_active(self) -> dict[str, Any]:
         """Download and verify the active generation before atomically replacing local artifacts."""
@@ -276,6 +457,25 @@ class S3ArtifactStorage:
                         shutil.copy2(target, backup)
                     os.replace(temp, target)
                     replaced.append((target, backup))
+                # The active manifest is a full generation snapshot. A stale
+                # alternate index omitted from it must not retain priority in
+                # retrieval after a failed/older generation is materialized.
+                manifest_paths = {item.path for item in entries}
+                for index, relative in enumerate(("index_fast/chunks.jsonl", "index/chunks.jsonl")):
+                    if relative in manifest_paths:
+                        continue
+                    target = self.data_root.joinpath(*PurePosixPath(relative).parts).resolve()
+                    if not target.is_relative_to(self.data_root) or not target.is_file():
+                        continue
+                    backup = backup_root / f"stale-index-{index}"
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, backup)
+                    target.unlink()
+                    replaced.append((target, backup))
+                # Update the local binding only after every manifest artifact
+                # has been installed. An absent legacy-v1 snapshot is recorded
+                # explicitly so production eligibility can fail closed.
+                self._write_local_generation_marker(generation, entries)
             except OSError:
                 for target, backup in reversed(replaced):
                     try:
