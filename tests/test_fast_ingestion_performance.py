@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import tempfile
 import time
 import threading
@@ -69,6 +70,7 @@ class FastIngestionPerformanceTests(unittest.TestCase):
                 (source / f"{document:05d}.json").write_text(json.dumps({
                     "doc_id": f"doc-{document:05d}", "url": f"https://svce.edu.in/synthetic/{document}",
                     "title": f"Synthetic SVCE page {document}", "text": text,
+                    "extraction_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 }), encoding="utf-8")
                 remaining -= chunks_for_document
                 document += 1

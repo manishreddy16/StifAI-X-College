@@ -21,6 +21,8 @@ from pypdf import PdfReader
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from ingestion.index_publisher import ensure_ingestion_enabled
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 RAW = DATA / "raw_fast"
@@ -172,6 +174,19 @@ def _read_cache(path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _has_verified_extraction(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    text = payload.get("text")
+    expected = payload.get("extraction_sha256")
+    return (
+        isinstance(text, str)
+        and isinstance(expected, str)
+        and re.fullmatch(r"[0-9a-f]{64}", expected) is not None
+        and hashlib.sha256(text.encode("utf-8")).hexdigest() == expected
+    )
+
+
 def download_document(url: str, *, processed_dir: str | Path = PROCESSED,
                      raw_dir: str | Path | None = None,
                      session: Any | None = None, session_factory: Callable = make_session) -> dict[str, Any]:
@@ -180,7 +195,8 @@ def download_document(url: str, *, processed_dir: str | Path = PROCESSED,
     output_path = Path(processed_dir) / f"{doc_id}.json"
     previous = _read_cache(output_path)
     headers: dict[str, str] = {}
-    if previous:
+    previous_extraction_verified = _has_verified_extraction(previous)
+    if previous and previous_extraction_verified:
         if previous.get("etag"):
             headers["If-None-Match"] = previous["etag"]
         if previous.get("last_modified"):
@@ -188,10 +204,16 @@ def download_document(url: str, *, processed_dir: str | Path = PROCESSED,
     try:
         response = client.get(url, timeout=TIMEOUT, headers=headers)
         fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        if response.status_code == 304 and previous:
+        if response.status_code == 304 and previous and previous_extraction_verified:
+            refreshed = dict(previous)
+            refreshed["last_checked_at"] = fetched_at
+            _atomic_json(output_path, refreshed)
             return {"status": "cached", "url": url, "reason": "not_modified",
                     "http_status": response.status_code, "final_url": getattr(response, "url", url),
                     "fetched_at": fetched_at, "content_type": response.headers.get("content-type", "")}
+        if response.status_code == 304:
+            return {"status": "failed", "url": url, "reason": "unverified_cache_not_modified",
+                    "http_status": response.status_code, "last_known_good_retained": bool(previous)}
         response.raise_for_status()
         # Redirects may stay within the SVCE source boundary, but content
         # fetched from an external redirect target is never admitted to the
@@ -222,7 +244,18 @@ def download_document(url: str, *, processed_dir: str | Path = PROCESSED,
                 except FileNotFoundError:
                     pass
             raw_path = str(raw_target)
-        if previous and previous.get("source_sha256") == content_hash:
+        if (previous and previous_extraction_verified
+                and previous.get("source_sha256") == content_hash):
+            refreshed = dict(previous)
+            refreshed.update({
+                "status_code": response.status_code,
+                "last_checked_at": fetched_at,
+                "etag": response.headers.get("ETag"),
+                "last_modified": response.headers.get("Last-Modified"),
+                "final_url": getattr(response, "url", url),
+                "content_type": response.headers.get("content-type", "").lower(),
+            })
+            _atomic_json(output_path, refreshed)
             return {"status": "cached", "url": url, "reason": "content_unchanged",
                     "http_status": response.status_code, "final_url": getattr(response, "url", url),
                     "fetched_at": fetched_at, "content_type": response.headers.get("content-type", ""),
@@ -256,6 +289,7 @@ def download_document(url: str, *, processed_dir: str | Path = PROCESSED,
             "doc_id": doc_id, "url": url, "title": title, "text": text,
             "content_type": content_type, "status_code": response.status_code,
             "collected_at": fetched_at,
+            "last_checked_at": fetched_at,
             "verification_status": (previous or {}).get("verification_status", "NEEDS_VERIFICATION"),
             "etag": response.headers.get("ETag"),
             "last_modified": response.headers.get("Last-Modified"),
@@ -358,6 +392,7 @@ def run_ingestion(*, start_url: str = BASE_URL, max_pages: int = MAX_URLS,
                   hold_activation_lock: bool = True,
                   registry_sync: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Reusable isolated runner; no directories are created until this call."""
+    ensure_ingestion_enabled()
     from ingestion.build_fast_index import build_index
     from ingestion.runner_lock import ingestion_lock
 

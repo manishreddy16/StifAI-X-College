@@ -251,7 +251,7 @@ class GroundedAnswerTests(FlowCase):
             self.assertEqual([s["url"] for s in out["sources"]], ["https://example.test/placements"])
         # ...while nav-only pages are not evidence for an off-topic question
         self.fake.calls.clear()
-        self.assertEqual(retrieval.answer_question("Best pizza near campus")["mode"], "insufficient_evidence")
+        self.assertEqual(retrieval.answer_question("Best pizza near campus")["mode"], "scope_redirect")
         self.assertEqual(self.fake.calls, [])
 
     def test_markdown_year_normalisation_applies_to_llm_answer(self):
@@ -268,9 +268,9 @@ class NoEvidenceTests(FlowCase):
     def test_offtopic_question_never_calls_llm(self):
         out = retrieval.answer_question("Best pizza near campus")
         self.assertEqual(self.fake.calls, [])
-        self.assertEqual(out["mode"], "insufficient_evidence")
+        self.assertEqual(out["mode"], "scope_redirect")
         self.assertEqual(out["sources"], [])
-        self.assertIn("couldn't find", out["answer"])
+        self.assertIn("SVCE", out["answer"])
 
     def test_empty_and_whitespace_question(self):
         for q in ("", "   \n"):
@@ -280,19 +280,20 @@ class NoEvidenceTests(FlowCase):
         self.assertEqual(self.fake.calls, [])
 
     def test_legacy_rollback_sends_irrelevant_context(self):
-        """Documents why the default changed: legacy fed unrelated pages to the model."""
+        """Off-topic scope redirects now run before either retrieval mode."""
         rows = LIB_CHUNKS + [{"chunk_id": "nav", "doc_id": "nav", "title": "Home", "url": "https://example.test/",
                               "text": "Home | Campus Life | Quick Links | Contact"}]
         write_jsonl(self.path, rows)
         retrieval._reset_state_for_tests()
         with mock.patch.dict(os.environ, {"RETRIEVAL_MODE": "legacy"}):
-            retrieval.answer_question("Best pizza near campus")
-        self.assertEqual(len(self.fake.calls), 1)
+            out = retrieval.answer_question("Best pizza near campus")
+        self.assertEqual(out["mode"], "scope_redirect")
+        self.assertEqual(len(self.fake.calls), 0)
         self.fake.calls.clear()
         with mock.patch.dict(os.environ, {"RETRIEVAL_MODE": "improved"}):
             out = retrieval.answer_question("Best pizza near campus")
         self.assertEqual(self.fake.calls, [])
-        self.assertEqual(out["mode"], "insufficient_evidence")
+        self.assertEqual(out["mode"], "scope_redirect")
 
 
 class LLMFailureTests(FlowCase):
@@ -571,7 +572,7 @@ class HttpEndpointTests(FlowCase):
 
     def test_chat_no_match(self):
         body = self.client.post("/api/v1/chat", json={"message": "Best pizza near campus"}).json()
-        self.assertEqual(body["mode"], "insufficient_evidence")
+        self.assertEqual(body["mode"], "scope_redirect")
         self.assertEqual(self.fake.calls, [])
 
     def test_chat_validation(self):

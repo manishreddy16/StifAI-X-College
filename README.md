@@ -69,6 +69,18 @@ SQLite remains the default local backend (`STIF_DB_PATH`, default `data/stif_cam
 
 See [Cloud readiness and guarded SQLite migration](docs/CLOUD_READINESS.md) for PostgreSQL setup preparation and the snapshot-first migration commands. Do not run the import against real records until it has been approved.
 
+### Canonical knowledge ingestion and safety
+
+The authenticated FastAPI ingestion endpoint is canonical: it runs the fast
+pipeline and synchronizes the source registry before publication. The direct
+fast-ingestion CLI does not synchronize registry bindings, so its output is
+not eligible for production retrieval. Set `STIF_DISABLE_INGESTION=1` to block
+the API, direct ingestion runners, index builder, publisher, and rollback
+activation before index artifacts are changed; keep this set in staging.
+Crawling never verifies a source: retrieval eligibility requires explicit
+registry review, and changing a verified source's content hash returns it to
+review.
+
 ### Shared knowledge-artifact storage
 
 The existing local `data/` directories remain the default. `STIF_STORAGE_BACKEND=r2` opts into private Cloudflare R2 storage for public SVCE source documents and retrieval indexes; the API hydrates and verifies the active immutable generation before serving. R2 requires the `boto3` dependency from `requirements-additions.txt`, private `STIF_STORAGE_*` settings, and PostgreSQL for a cross-instance publication lock. Seed an initially empty bucket only with an explicit reviewed upload: `python -m api.storage_cli seed-local --confirm-initial-seed`. Chat attachments remain transient and are not stored in R2. Never upload student records or personal documents without college approval. This repository phase did not upload anything or create a cloud account.

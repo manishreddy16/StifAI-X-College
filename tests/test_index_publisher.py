@@ -42,6 +42,15 @@ class TempIndexCase(unittest.TestCase):
 
 
 class PublishTests(TempIndexCase):
+    def test_disabled_publication_leaves_live_index_and_status_untouched(self):
+        before = self.seed_live()
+        staged = stage(self.index_dir, make_chunks("blocked"))
+        with mock.patch.dict(os.environ, {"STIF_DISABLE_INGESTION": "1"}):
+            with self.assertRaisesRegex(IndexPublishError, "disabled by STIF_DISABLE_INGESTION"):
+                publish_index(staged, self.index_dir)
+        self.assertEqual(self.live.read_bytes(), before)
+        self.assertFalse((self.index_dir / pub.STATUS_FILENAME).exists())
+
     def test_publish_into_empty_dir_creates_live_index(self):
         staged = stage(self.index_dir, make_chunks("new"))
         result = publish_index(staged, self.index_dir)
@@ -224,6 +233,13 @@ class PublishTests(TempIndexCase):
 
 
 class RollbackTests(TempIndexCase):
+    def test_disabled_ingestion_blocks_direct_rollback_activation(self):
+        before = self.seed_live("current")
+        with mock.patch.dict(os.environ, {"STIF_DISABLE_INGESTION": "1"}):
+            with self.assertRaisesRegex(IndexPublishError, "disabled by STIF_DISABLE_INGESTION"):
+                rollback_index(self.index_dir)
+        self.assertEqual(self.live.read_bytes(), before)
+
     def test_rollback_restores_previous_and_is_itself_reversible(self):
         old_bytes = self.seed_live("old")
         publish_index(stage(self.index_dir, make_chunks("new")), self.index_dir)
@@ -287,12 +303,22 @@ class BuildFastIndexTests(TempIndexCase):
         for i in range(n):
             body = text if text is not None else f"Synthetic document {i} about hostel and library. " * 20 + f" unique {i}"
             (self.source / f"d{i}.json").write_text(
-                json.dumps({"doc_id": f"d{i}", "url": f"https://example.test/{i}", "title": f"T{i}", "text": body}),
+                json.dumps({"doc_id": f"d{i}", "url": f"https://example.test/{i}", "title": f"T{i}",
+                            "text": body, "extraction_sha256": __import__("hashlib").sha256(
+                                body.encode("utf-8")).hexdigest()}),
                 encoding="utf-8",
             )
 
     def build(self, **kw):
         return self.bfi.build_index(self.source, self.index_dir, self.reports, **kw)
+
+    def test_disabled_builder_stops_before_creating_reports_or_index(self):
+        self.add_docs(1)
+        with mock.patch.dict(os.environ, {"STIF_DISABLE_INGESTION": "1"}):
+            with self.assertRaisesRegex(IndexPublishError, "disabled by STIF_DISABLE_INGESTION"):
+                self.build()
+        self.assertFalse(self.reports.exists())
+        self.assertFalse(self.index_dir.exists())
 
     def test_builds_and_publishes(self):
         self.add_docs(4)
@@ -379,6 +405,59 @@ class BuildFastIndexTests(TempIndexCase):
         rows = [json.loads(line) for line in self.live.read_text(encoding="utf-8").splitlines()]
         self.assertEqual({row["url"] for row in rows}, {"https://example.test/1"})
 
+    def test_missing_extraction_hash_is_excluded_from_index(self):
+        self.add_docs(2)
+        path = self.source / "d0.json"
+        row = json.loads(path.read_text(encoding="utf-8"))
+        row.pop("extraction_sha256")
+        row["verification_status"] = "VERIFIED"
+        path.write_text(json.dumps(row), encoding="utf-8")
+        self.build()
+        rows = [json.loads(line) for line in self.live.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({item["url"] for item in rows}, {"https://example.test/1"})
+
+    def test_cached_verification_claim_is_not_trusted_without_registry_binding(self):
+        import hashlib
+
+        self.add_docs(1)
+        path = self.source / "d0.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["verification_status"] = "VERIFIED"
+        doc["source_sha256"] = hashlib.sha256(b"source bytes").hexdigest()
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.build()
+        row = json.loads(self.live.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(row["verification_status"], "NEEDS_VERIFICATION")
+        self.assertIsNone(row["source_id"])
+        self.assertIsNone(row["content_hash"])
+
+    def test_current_registry_binding_and_fetch_provenance_are_published(self):
+        import hashlib
+
+        self.add_docs(1)
+        path = self.source / "d0.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["url"] = "https://svce.edu.in/test"
+        doc["source_sha256"] = hashlib.sha256(b"source bytes").hexdigest()
+        doc["collected_at"] = "2026-11-29T18:00:00Z"
+        doc["last_checked_at"] = "2026-11-29T18:05:00Z"
+        doc["final_url"] = doc["url"]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        canonical_url = doc["url"]
+        binding = {
+            "source_id": "reviewed-source-id",
+            "content_hash": doc["source_sha256"],
+            "academic_year": "2026-27",
+            "verification_status": "VERIFIED",
+        }
+        self.build(registry_sources={canonical_url: binding})
+        row = json.loads(self.live.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(row["verification_status"], "VERIFIED")
+        self.assertEqual(row["source_id"], "reviewed-source-id")
+        self.assertEqual(row["collected_at"], "2026-11-29T18:00:00Z")
+        self.assertEqual(row["last_checked_at"], "2026-11-29T18:05:00Z")
+        self.assertEqual(row["source_refs"][0]["verification_status"], "VERIFIED")
+
     def test_crash_mid_build_leaves_live_index_and_cleans_staging(self):
         self.add_docs(3)
         self.build()
@@ -439,6 +518,13 @@ class RunIngestionPublishTests(TempIndexCase):
         self.assertTrue(report["published"])
         self.assertTrue(report["sha256"])
         self.assertTrue(self.live.is_file())
+
+    def test_disabled_legacy_runner_stops_before_creating_data_directories(self):
+        with mock.patch.dict(os.environ, {"STIF_DISABLE_INGESTION": "1"}):
+            with self.assertRaisesRegex(IndexPublishError, "disabled by STIF_DISABLE_INGESTION"):
+                self.ri.run_ingestion("https://example.test/", 5)
+        self.assertFalse((self.root / "data" / "raw").exists())
+        self.assertFalse((self.root / "data" / "processed").exists())
 
     def test_empty_crawl_does_not_destroy_existing_index(self):
         self.run_with_pages([self.page(i) for i in range(3)])

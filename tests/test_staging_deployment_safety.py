@@ -112,7 +112,8 @@ class StagingDeploymentSafetyTests(unittest.TestCase):
     def test_candidate_marker_blocks_evidence_and_legacy_status_remains_compatible(self):
         self.assertEqual(retrieval._answer_eligible_hits([LIBRARY]), [])
         legacy_record = {**LIBRARY, "candidate_only": False}
-        self.assertEqual(retrieval._answer_eligible_hits([legacy_record]), [legacy_record])
+        with mock.patch.dict(os.environ, {"STIF_ENV": "local"}):
+            self.assertEqual(retrieval._answer_eligible_hits([legacy_record]), [legacy_record])
 
     def test_staging_source_eligibility_fails_closed_without_a_verified_generation(self):
         with mock.patch.dict(os.environ, {"STIF_ENV": "staging"}), \

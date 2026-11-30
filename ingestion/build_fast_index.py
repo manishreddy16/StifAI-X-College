@@ -14,6 +14,7 @@ from ingestion.index_publisher import (  # noqa: E402
     IndexPublishError,
     IndexValidationError,
     discard_staging,
+    ensure_ingestion_enabled,
     new_staging_dir,
     publish_index,
     settings_from_env,
@@ -71,6 +72,7 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls
     build passes validation. Chunking and deduplication are unchanged.
     Raises IndexValidationError / IndexPublishError when nothing was published.
     """
+    ensure_ingestion_enabled()
     source_dir = Path(source_dir or SOURCE_DIR)
     index_dir = Path(index_dir or INDEX_DIR)
     report_dir = Path(report_dir or REPORT_DIR)
@@ -104,8 +106,10 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls
                 raw_text = doc.get("text", "")
                 expected_extraction = doc.get("extraction_sha256")
                 if (not isinstance(raw_text, str) or
-                        (expected_extraction and hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != expected_extraction)):
-                    print(f"SKIP {file.name}: cached extraction checksum mismatch")
+                        not isinstance(expected_extraction, str) or
+                        not re.fullmatch(r"[0-9a-f]{64}", expected_extraction) or
+                        hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != expected_extraction):
+                    print(f"SKIP {file.name}: cached extraction checksum is missing or mismatched")
                     continue
                 text = clean_text(raw_text)
 
@@ -138,16 +142,32 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls
                     source_id = binding.get("source_id") if isinstance(binding, dict) else None
                     registered_hash = binding.get("content_hash") if isinstance(binding, dict) else None
                     academic_year = binding.get("academic_year") if isinstance(binding, dict) else None
+                    verification_status = (
+                        binding.get("verification_status")
+                        if isinstance(binding, dict) else None
+                    )
                     content_hash = doc.get("source_sha256")
                     if (not isinstance(content_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", content_hash)
                             or registered_hash != content_hash
                             or not isinstance(source_id, str) or not source_id.strip()):
                         source_id = None
                         content_hash = None
+                        academic_year = None
+                        verification_status = "NEEDS_VERIFICATION"
+                    elif verification_status not in {
+                        "OFFICIAL_UNVERIFIED", "VERIFIED", "OUTDATED", "CONFLICTING", "REJECTED",
+                    }:
+                        verification_status = "NEEDS_VERIFICATION"
+                    collected_at = doc.get("collected_at")
+                    last_checked_at = doc.get("last_checked_at")
+                    final_url = doc.get("final_url") or url
                     source_ref = {"doc_id": doc_id, "title": title, "url": url,
                                   "canonical_url": canonical_url,
                                   "source_id": source_id, "content_hash": content_hash,
-                                  "academic_year": academic_year}
+                                  "academic_year": academic_year,
+                                  "verification_status": verification_status,
+                                  "collected_at": collected_at, "last_checked_at": last_checked_at,
+                                  "final_url": final_url}
                     if chunk_hash in seen_chunks:
                         duplicate_chunks += 1
                         refs = duplicate_refs.setdefault(chunk_hash, [])
@@ -164,10 +184,11 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls
                         "source_id": source_id,
                         "content_hash": content_hash,
                         "academic_year": academic_year,
+                        "collected_at": collected_at,
+                        "last_checked_at": last_checked_at,
+                        "final_url": final_url,
                         "content_type": doc.get("content_type", ""),
-                        "verification_status": doc.get(
-                            "verification_status", "NEEDS_VERIFICATION"
-                        ),
+                        "verification_status": verification_status,
                         "text": chunk,
                     }
 
@@ -205,7 +226,9 @@ def build_index(source_dir=None, index_dir=None, report_dir=None, *, active_urls
                 normalized = re.sub(r"\s+", " ", record["text"]).strip().casefold()
                 chunk_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
                 primary = {key: record.get(key, "") for key in
-                           ("doc_id", "title", "url", "canonical_url", "source_id", "content_hash", "academic_year")}
+                           ("doc_id", "title", "url", "canonical_url", "source_id", "content_hash",
+                            "academic_year", "verification_status", "collected_at", "last_checked_at",
+                            "final_url")}
                 record["source_refs"] = [primary, *duplicate_refs.get(chunk_hash, [])]
                 output.write(json.dumps(record, ensure_ascii=False) + "\n")
         base_chunks_path.unlink()

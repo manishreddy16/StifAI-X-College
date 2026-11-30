@@ -37,6 +37,11 @@ class SourceRegistryTests(DbTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["canonical_url"], "https://svce.edu.in/admissions")
         self.assertEqual(rows[0]["verification_status"], "OFFICIAL_UNVERIFIED")
+        result = self.observe()
+        self.assertEqual(
+            result["source_bindings"]["https://svce.edu.in/admissions"]["verification_status"],
+            "OFFICIAL_UNVERIFIED",
+        )
         self.assertEqual(rows[0]["last_successfully_checked_at"], "2026-11-19T10:00:00Z")
         self.assertEqual(len(rows[0].get("history", [])), 0)
 
@@ -52,6 +57,12 @@ class SourceRegistryTests(DbTestCase):
                                           "content_hash": "b" * 64, "success": True}], now=T0)
         changed = sr.get_source(self.conn, source["source_id"])
         self.assertEqual(changed["verification_status"], "OFFICIAL_UNVERIFIED")
+        result = sr.register_discovery(self.conn, [{"url": source["canonical_url"], "title": "Admissions",
+                                                    "content_hash": "b" * 64, "success": True}], now=T0)
+        self.assertEqual(
+            result["source_bindings"][source["canonical_url"]]["verification_status"],
+            "OFFICIAL_UNVERIFIED",
+        )
         self.assertIsNone(changed["reviewer_id"])
         self.assertEqual([e["action"] for e in changed["history"]],
                          ["DISCOVERED", "REVIEW_DECISION", "CONTENT_CHANGED_REVIEW_REQUIRED"])

@@ -134,7 +134,7 @@ class HealthyIndexTests(DataDirCase):
         self.assertEqual(lib["context_urls"], ["https://example.test/library"])
         self.assertEqual(lib["returned_source_urls"], ["https://example.test/library"])
         self.assertEqual(lib["context_urls_not_cited"], [])
-        self.assertEqual(pizza["mode"], "insufficient_evidence")
+        self.assertEqual(pizza["mode"], "scope_redirect")
         self.assertFalse(pizza["llm_called"])
 
     def test_no_llm_check_flag(self):
@@ -295,20 +295,27 @@ class SafetyTests(DataDirCase):
             return True
 
         try:
-            with mock.patch.object(dotenv.main.DotEnv, "set_as_environment_variables", fake_set_env), \
-                    mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("OPENROUTER_API_KEY", None)
-                sys.modules.pop("api.retrieval")
-                cli.import_retrieval(False)
-                self.assertEqual(calls, [])
-                self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+            with tempfile.TemporaryDirectory() as temp_dir:
+                # The suite is launched with PYTHON_DOTENV_DISABLED=1. For the
+                # explicit opt-in branch, point dotenv at an isolated empty file
+                # and mock its setter, never at the repository's real .env.
+                isolated_env = Path(temp_dir) / ".env"
+                isolated_env.write_text("", encoding="utf-8")
+                with mock.patch.object(dotenv.main.DotEnv, "set_as_environment_variables", fake_set_env), \
+                        mock.patch.object(dotenv.main, "find_dotenv", return_value=str(isolated_env)), \
+                        mock.patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED": ""}, clear=False):
+                    os.environ.pop("OPENROUTER_API_KEY", None)
+                    sys.modules.pop("api.retrieval")
+                    cli.import_retrieval(False)
+                    self.assertEqual(calls, [])
+                    self.assertNotIn("OPENROUTER_API_KEY", os.environ)
 
-                sys.modules.pop("api.retrieval")
-                _, state = cli.import_retrieval(True)
-                self.assertEqual(calls, [1])
-                self.assertTrue(state["dotenv_called"])
-                self.assertNotIn("OPENROUTER_API_KEY", os.environ)  # secret-named variable removed
-                self.assertEqual(os.environ.get("DIAG_HARMLESS_SETTING"), "ok")
+                    sys.modules.pop("api.retrieval")
+                    _, state = cli.import_retrieval(True)
+                    self.assertEqual(calls, [1])
+                    self.assertTrue(state["dotenv_called"])
+                    self.assertNotIn("OPENROUTER_API_KEY", os.environ)  # secret-named variable removed
+                    self.assertEqual(os.environ.get("DIAG_HARMLESS_SETTING"), "ok")
         finally:
             os.environ.pop("DIAG_HARMLESS_SETTING", None)
             sys.modules["api.retrieval"] = original

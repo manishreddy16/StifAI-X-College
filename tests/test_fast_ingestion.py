@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from ingestion import fast_ingestion as fast
+from ingestion.index_publisher import IndexPublishError
 from ingestion.fast_ingestion import FastIngestionActivationError
 from ingestion.runner_lock import IngestionAlreadyRunning, ingestion_lock, ingestion_lock_is_held
 
@@ -100,13 +101,16 @@ class FastIngestionTests(unittest.TestCase):
         self.assertTrue(non_html.request_errors)
 
     def test_etag_304_reuses_successful_cache(self):
+        import hashlib
+
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             doc_id = __import__("hashlib").sha256(b"https://svce.edu.in/page").hexdigest()[:18]
             path = root / f"{doc_id}.json"
             path.write_text(json.dumps({"url": "https://svce.edu.in/page", "text": "kept",
                                        "etag": '"v1"', "last_modified": "Mon, 01 Jan 2024 00:00:00 GMT",
-                                       "source_sha256": "old"}), encoding="utf-8")
+                                       "source_sha256": "a" * 64,
+                                       "extraction_sha256": hashlib.sha256(b"kept").hexdigest()}), encoding="utf-8")
             session = FakeSession(lambda *_: Response(status=304))
             result = fast.download_document("https://svce.edu.in/page", processed_dir=root, session=session)
             self.assertEqual(result["status"], "cached")
@@ -114,6 +118,7 @@ class FastIngestionTests(unittest.TestCase):
                 "If-None-Match": '"v1"', "If-Modified-Since": "Mon, 01 Jan 2024 00:00:00 GMT",
             })
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["text"], "kept")
+            self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["last_checked_at"])
 
     def test_unchanged_content_hash_reuses_extraction_without_validator(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -122,11 +127,48 @@ class FastIngestionTests(unittest.TestCase):
             doc_id = __import__("hashlib").sha256(b"https://svce.edu.in/page").hexdigest()[:18]
             path = root / f"{doc_id}.json"
             path.write_text(json.dumps({"url": "https://svce.edu.in/page", "text": "cached",
-                                       "source_sha256": __import__("hashlib").sha256(body).hexdigest()}), encoding="utf-8")
+                                       "source_sha256": __import__("hashlib").sha256(body).hexdigest(),
+                                       "extraction_sha256": __import__("hashlib").sha256(b"cached").hexdigest()}),
+                            encoding="utf-8")
             result = fast.download_document("https://svce.edu.in/page", processed_dir=root,
                                              session=FakeSession(lambda *_: Response(body)))
             self.assertEqual(result["reason"], "content_unchanged")
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["text"], "cached")
+
+    def test_missing_extraction_hash_forces_reextraction_of_unchanged_source(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            url = "https://svce.edu.in/page"
+            body = b"<html><title>Page</title><main>new extracted text</main></html>"
+            doc_id = hashlib.sha256(url.encode()).hexdigest()[:18]
+            path = root / f"{doc_id}.json"
+            path.write_text(json.dumps({
+                "url": url, "text": "stale cached extraction",
+                "source_sha256": hashlib.sha256(body).hexdigest(),
+            }), encoding="utf-8")
+            result = fast.download_document(url, processed_dir=root,
+                                            session=FakeSession(lambda *_: Response(body)))
+            updated = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(updated["text"], "new extracted text")
+            self.assertEqual(updated["extraction_sha256"], hashlib.sha256(b"new extracted text").hexdigest())
+
+    def test_unverified_cache_does_not_send_validators_or_trust_304(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            url = "https://svce.edu.in/page"
+            doc_id = __import__("hashlib").sha256(url.encode()).hexdigest()[:18]
+            path = root / f"{doc_id}.json"
+            original = {"url": url, "text": "legacy text", "etag": '"v1"'}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            session = FakeSession(lambda *_: Response(status=304))
+            result = fast.download_document(url, processed_dir=root, session=session)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["reason"], "unverified_cache_not_modified")
+            self.assertEqual(session.calls[0][1]["headers"], {})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
 
     def test_empty_failed_and_unsupported_refreshes_preserve_last_good(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -256,7 +298,7 @@ class FastIngestionTests(unittest.TestCase):
                 self.assertTrue(observations[0]["success"])
                 return {"created": 1, "source_bindings": {
                     fast.BASE_URL: {"source_id": "registry-issued-id", "content_hash": "a" * 64,
-                                    "academic_year": "2025-26"}
+                                        "academic_year": "2025-26", "verification_status": "OFFICIAL_UNVERIFIED"}
                 }}
             def build(*args, **kwargs):
                 order.append("build")
@@ -272,6 +314,22 @@ class FastIngestionTests(unittest.TestCase):
             self.assertEqual(report["source_registry"]["created"], 1)
             self.assertEqual(report["source_registry"]["source_bindings"][fast.BASE_URL]["source_id"],
                              "registry-issued-id")
+            self.assertEqual(report["source_registry"]["source_bindings"][fast.BASE_URL]["verification_status"],
+                             "OFFICIAL_UNVERIFIED")
+
+    def test_disabled_runner_does_not_create_directories_or_start_discovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with mock.patch.dict("os.environ", {"STIF_DISABLE_INGESTION": "1"}), \
+                 mock.patch.object(fast, "discover_urls") as discover:
+                with self.assertRaisesRegex(IndexPublishError, "disabled by STIF_DISABLE_INGESTION"):
+                    fast.run_ingestion(
+                        raw_dir=root / "raw", processed_dir=root / "processed",
+                        index_dir=root / "index", reports_dir=root / "reports",
+                        inventory_path=root / "inventory.json",
+                    )
+            discover.assert_not_called()
+            self.assertFalse((root / "raw").exists())
 
     def test_registry_failure_prevents_index_publication(self):
         with tempfile.TemporaryDirectory() as folder:

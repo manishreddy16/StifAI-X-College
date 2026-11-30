@@ -66,6 +66,24 @@ class NormalisationTests(unittest.TestCase):
         self.assertEqual(rq.extract_academic_years("packages 8.5-12.0 LPA and 2023-25"), ())
 
 
+class AdmissionEvidenceFilterTests(unittest.TestCase):
+    def test_navigation_only_admission_evidence_is_removed_and_not_sent_to_llm(self):
+        evidence = [{
+            "url": "https://svce.edu.in/admission.php",
+            "title": "Admissions",
+            "text": "Quick links examination cell campus life fresher's fest",
+        }]
+        question = "What is the SVCE admission process?"
+        self.assertEqual(retrieval._filter_admission_evidence(question, evidence), [])
+        with mock.patch.object(
+            retrieval, "_openrouter_configuration",
+            return_value=("test-key", "test-model", "https://openrouter.ai/api/v1"),
+        ), mock.patch.object(retrieval, "_openrouter_key_is_configured", return_value=True), \
+             mock.patch.object(retrieval.requests, "post") as request:
+            self.assertIsNone(retrieval._generate_with_llm(question, evidence))
+        request.assert_not_called()
+
+
 class StemTests(unittest.TestCase):
     def test_plurals(self):
         self.assertEqual(rq.stem("fees"), "fee")

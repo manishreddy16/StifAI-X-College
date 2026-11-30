@@ -14,6 +14,7 @@ fixed; it is NOT an estimate of accuracy on the real college index.
 from __future__ import annotations
 
 import json
+import hashlib
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -304,11 +305,24 @@ def build_chunks_file(directory: str | Path | None = None, docs: list[Doc] | Non
     base = Path(directory) if directory else Path(tempfile.mkdtemp(prefix="synthetic_idx_"))
     src, idx, rep = base / "processed", base / "index", base / "reports"
     src.mkdir(parents=True, exist_ok=True)
-    for i, doc in enumerate(docs if docs is not None else DOCS):
+    synthetic_docs = list(docs if docs is not None else DOCS)
+    for i, doc in enumerate(synthetic_docs):
         (src / f"doc_{i:03d}.json").write_text(json.dumps({
             "doc_id": f"doc_{i:03d}", "url": doc.url, "title": doc.title, "text": doc.body,
             "content_type": doc.content_type, "verification_status": doc.verification_status,
+            "extraction_sha256": hashlib.sha256(doc.body.encode("utf-8")).hexdigest(),
         }, ensure_ascii=False), encoding="utf-8")
     build_index(source_dir=src, index_dir=idx, report_dir=rep, min_chunks=1,
                 max_invalid_ratio=0.5, min_size_ratio=0.0)
-    return idx / "chunks.jsonl"
+    chunks_path = idx / "chunks.jsonl"
+    # These fictional example.test records have no real source registry. Restore
+    # their authored labels only in this isolated retrieval-quality fixture.
+    statuses = {f"doc_{i:03d}": doc.verification_status for i, doc in enumerate(synthetic_docs)}
+    rows = [json.loads(line) for line in chunks_path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        row["verification_status"] = statuses.get(row.get("doc_id"), "NEEDS_VERIFICATION")
+    chunks_path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    return chunks_path

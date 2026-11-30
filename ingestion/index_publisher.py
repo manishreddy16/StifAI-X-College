@@ -72,6 +72,14 @@ class IndexPublishError(Exception):
         self.live_modified = live_modified
 
 
+def ensure_ingestion_enabled() -> None:
+    """Block collection and index publication when ingestion is disabled."""
+    if os.getenv("STIF_DISABLE_INGESTION", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
+        raise IndexPublishError("Ingestion and index publication are disabled by STIF_DISABLE_INGESTION.")
+
+
 @dataclass
 class ValidationResult:
     path: str
@@ -332,6 +340,7 @@ def publish_index(
     ``IndexValidationError`` / ``IndexPublishError`` is raised. The outcome is
     recorded in ``<index_dir>/.last_publish.json``.
     """
+    ensure_ingestion_enabled()
     staged_file = Path(staged_file)
     index_dir = Path(index_dir)
     live = index_dir / CHUNKS_FILENAME
@@ -438,6 +447,7 @@ def rollback_index(
     The current live file is itself backed up first, so a rollback can be
     undone. The backup is validated before it is activated.
     """
+    ensure_ingestion_enabled()
     index_dir = Path(index_dir)
     live = index_dir / CHUNKS_FILENAME
     backups = list_backups(index_dir)

@@ -101,7 +101,12 @@ def register_discovery(conn, observations: list[dict], *, active_urls: set[str] 
                                 content_hash=digest, now=timestamp)
                 created += 1
                 checked += int(successful)
-                source_bindings[url] = {"source_id": source_id, "content_hash": digest, "academic_year": None}
+                source_bindings[url] = {
+                    "source_id": source_id,
+                    "content_hash": digest,
+                    "academic_year": None,
+                    "verification_status": "OFFICIAL_UNVERIFIED",
+                }
                 continue
             old_hash = existing["content_hash"]
             old_status = existing["verification_status"]
@@ -135,7 +140,8 @@ def register_discovery(conn, observations: list[dict], *, active_urls: set[str] 
             checked += int(successful)
             source_bindings[url] = {"source_id": existing["source_id"],
                                     "content_hash": digest or old_hash,
-                                    "academic_year": existing["academic_year"]}
+                                    "academic_year": existing["academic_year"],
+                                    "verification_status": new_status}
         if active_canonical is not None:
             rows = conn.execute("SELECT source_id, canonical_url, verification_status FROM source_registry WHERE is_active = TRUE").fetchall()
             for row in rows:

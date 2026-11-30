@@ -22,6 +22,7 @@ from ingestion.index_publisher import (
     IndexPublishError,
     IndexValidationError,
     discard_staging,
+    ensure_ingestion_enabled,
     new_staging_dir,
     publish_index,
     settings_from_env,
@@ -127,6 +128,7 @@ def download_pdfs(seed_urls: list[str], allowed_domains: set[str], timeout: int 
 
 
 def run_ingestion(start_url: str | None = None, max_pages: int | None = None):
+    ensure_ingestion_enabled()
     ensure_dirs()
     start_url = start_url or os.getenv("START_URL", "https://svce.edu.in/")
     allowed_domains = set(d.strip().lower() for d in os.getenv(
