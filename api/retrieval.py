@@ -2231,6 +2231,13 @@ _COLLEGE_TOPIC_HINTS = (
     "placement", "exam", "examination", "timetable", "contact",
     "principal", "transport", "bus", "scholarship", "document",
     "eligibility", "eapcet", "ecet", "counselling", "counseling",
+    "btech", "mtech", "mba", "cse", "ece", "eee", "civil",
+    "mechanical", "mechan", "data science",
+    "semester", "regulation", "revaluation", "anti ragging",
+    "grievance", "office", "address", "phone", "email",
+    "candidate", "evidence", "knowledge", "index",
+    "student", "students", "report", "placed", "package",
+    "highest", "academic year",
 )
 
 
@@ -2271,18 +2278,41 @@ def _scope_redirect_response() -> dict[str, Any]:
     }
 
 
-def _is_clearly_unrelated_question(question: str) -> bool:
+def _is_out_of_scope_question(
+    question: str,
+    prior_user_messages: list[str] | None = None,
+) -> bool:
     normalized = re.sub(r"\s+", " ", question.strip().lower())
-    phrases = (
-        "cricket world cup",
+    if not normalized:
+        return False
+    if not re.search(r"[^\W_]", normalized, re.UNICODE):
+        return False
+    unrelated_phrases = (
+        "capital of",
+        "tell me a joke",
+        "tell me joke",
+        "write a poem",
+        "tell me a story",
+        "world cup",
         "bitcoin",
         "weather",
         "bake a chocolate cake",
-        "capital of france",
         "quantum entanglement",
         "pizza near",
+        "joke",
     )
-    return any(phrase in normalized for phrase in phrases)
+    if any(phrase in normalized for phrase in unrelated_phrases):
+        return True
+    if any(hint in normalized for hint in _COLLEGE_TOPIC_HINTS):
+        return False
+    for prior in prior_user_messages or []:
+        prior_normalized = re.sub(r"\s+", " ", str(prior).strip().lower())
+        if any(hint in prior_normalized for hint in _COLLEGE_TOPIC_HINTS):
+            return False
+    return bool(re.match(
+        r"^(?:what|who|where|when|why|which|how)\b",
+        normalized,
+    )) and "?" in question
 
 
 def answer_question(
@@ -2294,6 +2324,18 @@ def answer_question(
 ) -> dict[str, Any]:
     question = question.strip()
     user_document_text = user_document_text.strip() if user_document_text else None
+    if len(question) > 3000:
+        return {
+            "answer": "Your question is too long. Please shorten it to 3,000 characters or fewer.",
+            "sources": [],
+            "mode": "invalid_input",
+        }
+    if question and not re.search(r"[^\W_]", question, re.UNICODE):
+        return {
+            "answer": "Please enter a text question about SVCE.",
+            "sources": [],
+            "mode": "invalid_input",
+        }
     if user_document_text and len(user_document_text) > MAX_USER_DOCUMENT_CHARS:
         raise ValueError(f"Uploaded document text exceeds {MAX_USER_DOCUMENT_CHARS:,} characters.")
 
@@ -2338,7 +2380,7 @@ def answer_question(
             "mode": inner["mode"],
         }
 
-    if _is_clearly_unrelated_question(question):
+    if not user_document_text and _is_out_of_scope_question(question, prior_user_messages):
         return _scope_redirect_response()
 
     question, clarification = resolve_follow_up(question, prior_user_messages)

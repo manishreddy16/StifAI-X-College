@@ -163,6 +163,16 @@ class ChatRequest(BaseModel):
     attachment_name: str | None = Field(default=None, max_length=255)
     prior_user_messages: list[str] = Field(default_factory=list)
 
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Please enter a text question.")
+        if not re.search(r"[^\W_]", stripped, re.UNICODE):
+            raise ValueError("Please enter a text question.")
+        return stripped
+
     @field_validator("prior_user_messages")
     @classmethod
     def validate_prior_user_messages(cls, value: list[str]) -> list[str]:

@@ -4,8 +4,9 @@ import hashlib
 import os
 import unittest
 from unittest import mock
+from fastapi.testclient import TestClient
 
-from api import retrieval
+from api import main, retrieval
 
 
 def hit(*, status="VERIFIED", source_id="source-1", url="https://svce.edu.in/admissions"):
@@ -30,6 +31,85 @@ def hit(*, status="VERIFIED", source_id="source-1", url="https://svce.edu.in/adm
 
 
 class ConversationIntentTests(unittest.TestCase):
+    def test_complete_message_matrix_without_index_or_llm(self):
+        greetings = ("hi", "hello", "hey", "good morning", "how are you?",
+                     "what's up?", "thank you", "bye")
+        for message in greetings:
+            with self.subTest(message=message), \
+                 mock.patch.object(retrieval, "retrieve") as retrieve, \
+                 mock.patch.object(retrieval, "_generate_with_llm") as generate:
+                result = retrieval.answer_question(message)
+            self.assertEqual(result["mode"], "conversational")
+            retrieve.assert_not_called()
+            generate.assert_not_called()
+
+        factual = (
+            "What courses does SVCE offer?",
+            "What is the admission process?",
+            "What are the fees?",
+            "Tell me about placements.",
+            "What is the principal office contact number?",
+        )
+        for message in factual:
+            with self.subTest(message=message), \
+                 mock.patch.object(retrieval, "legacy_retrieval_enabled", return_value=False), \
+                 mock.patch.object(retrieval, "retrieve") as retrieve, \
+                 mock.patch.object(retrieval, "_generate_with_llm") as generate:
+                result = retrieval.answer_question(message)
+            self.assertEqual(result["mode"], "index_unavailable")
+            retrieve.assert_not_called()
+            generate.assert_not_called()
+
+        mixed = (
+            ("Hi, what courses are offered?", "Hey!"),
+            ("Hello, what is the admission process?", "Hey!"),
+        )
+        for message, greeting in mixed:
+            with self.subTest(message=message), \
+                 mock.patch.object(retrieval, "legacy_retrieval_enabled", return_value=False), \
+                 mock.patch.object(retrieval, "retrieve") as retrieve, \
+                 mock.patch.object(retrieval, "_generate_with_llm") as generate:
+                result = retrieval.answer_question(message)
+            self.assertIn(greeting, result["answer"])
+            self.assertEqual(result["mode"], "index_unavailable")
+            retrieve.assert_not_called()
+            generate.assert_not_called()
+
+        unrelated = (
+            "What is the capital of Japan?",
+            "Tell me a joke.",
+            "Write a poem.",
+        )
+        for message in unrelated:
+            with self.subTest(message=message), \
+                 mock.patch.object(retrieval, "retrieve") as retrieve, \
+                 mock.patch.object(retrieval, "_generate_with_llm") as generate:
+                result = retrieval.answer_question(message)
+            self.assertEqual(result["mode"], "scope_redirect")
+            retrieve.assert_not_called()
+            generate.assert_not_called()
+
+    def test_api_validation_and_chat_pipeline(self):
+        client = TestClient(main.app)
+        greeting = client.post("/api/v1/chat", json={"message": "hi"})
+        self.assertEqual(greeting.status_code, 200)
+        self.assertEqual(greeting.json()["mode"], "conversational")
+
+        empty = client.post("/api/v1/chat", json={"message": "   "})
+        self.assertEqual(empty.status_code, 422)
+
+        punctuation = client.post("/api/v1/chat", json={"message": "!!!"})
+        self.assertEqual(punctuation.status_code, 422)
+
+        too_long = client.post("/api/v1/chat", json={"message": "x" * 3001})
+        self.assertEqual(too_long.status_code, 422)
+
+        unrelated = client.post(
+            "/api/v1/chat",
+            json={"message": "What is the capital of Japan?"},
+        )
+        self.assertEqual(unrelated.status_code, 200)
+        self.assertEqual(unrelated.json()["mode"], "scope_redirect")
     def test_common_greetings_do_not_retrieve(self):
         messages = (
             "Hi", "hello!", "HEY", "What's up?", "How are you?",
